@@ -23,9 +23,14 @@ Windows tool Firmware Doctor; this project only configures the device.
 Installation
 ------------
 
-You need the python `hid` package, which wraps the hidapi C library
-(`apt install libhidapi-hidraw0` on Debian and Ubuntu). See
-<https://github.com/apmorton/pyhidapi> for more information. The offline
+You need a python package for the hidapi C library. Either of these works:
+
+* `python3-hid` on Debian and Ubuntu (`apt install python3-hid`). It is the
+  package [`hidapi`](https://github.com/trezor/cython-hidapi) on PyPI.
+* [`hid`](https://github.com/apmorton/pyhidapi) from PyPI, which also needs the
+  C library (`apt install libhidapi-hidraw0` on Debian and Ubuntu).
+
+Both install a module named `hid`, so do not mix them in one environment. The offline
 commands (`analyze`, `compute`, `pll`) and the Python API for frequency
 planning work without it.
 
@@ -579,7 +584,8 @@ The `gps` command listens on the device's interrupt endpoint and decodes the
 u-blox UBX messages it carries: position, fix and dilution of precision
 (NAV-PVT, NAV-STATUS, NAV-DOP), UTC time and its accuracy (NAV-TIMEUTC),
 satellites with signal strength and health (NAV-SAT), receiver clock bias and
-drift (NAV-CLOCK) and the receiver version (MON-VER). With `--json` the result
+drift (NAV-CLOCK), the receiver version (MON-VER) and the antenna status with
+noise and jamming indicators (MON-HW). With `--json` the result
 includes a `summary` with satellites tracked and used per constellation and
 the mean signal level of the used ones. By default it only listens and sends
 nothing to the device.
@@ -590,8 +596,8 @@ $ ./lbgpsdo.py gps --follow --json
 ```
 
 The Mini only streams GPS data after a vendor command sequence, which
-`--enable-stream` sends; `--version` requests the receiver version. These
-commands were documented by the [lbe-142x](https://github.com/bvernoux/lbe-142x)
+`--enable-stream` sends; `--version` requests the receiver version and
+`--antenna` the antenna status. The stream and version commands were documented by the [lbe-142x](https://github.com/bvernoux/lbe-142x)
 project from USB captures of the Mini's vendor tool. They are untested on the
 dual output GPS Reference Clock (LBE-1418), so there you need `--force` to
 send them. If you try it, please report whether it works.

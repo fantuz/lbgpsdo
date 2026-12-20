@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import sys
+import types
 from fractions import Fraction
 
 import pytest
@@ -588,3 +589,141 @@ def test_ubx_timeutc_status_dop():
     assert s['fix'] == "3D" and s['ttff_ms'] == 31000
     d = UBXParser.decode(0x01, 0x04, struct.pack("<IHHHHHHH", 5, 250, 180, 120, 150, 90, 60, 70))
     assert d['pdop'] == 1.8 and d['type'] == "NAV-DOP"
+
+
+#
+# cython-hidapi (Debian: python3-hid) instead of pyhidapi
+#
+
+class FakeCythonDevice(object):
+    """Same device behind the calling convention of cython-hidapi."""
+
+    def __init__(self, dev):
+        self.dev = dev
+        self.timeouts = []
+
+    def open_path(self, path):
+        assert path == b"/dev/hidraw0"
+
+    def send_feature_report(self, data):
+        return self.dev.send_feature_report(data)
+
+    def get_feature_report(self, report_id, size):
+        return list(self.dev.get_feature_report(report_id, size))
+
+    def read(self, size, timeout_ms = 0):
+        self.timeouts.append(timeout_ms)
+        return list(self.dev.read(size, timeout_ms))
+
+    def error(self):
+        return "it broke"
+
+    def close(self):
+        self.dev.close()
+
+
+def cython_module(name, dev):
+    m = types.ModuleType(name)
+    m.device = lambda: dev
+    m.enumerate = lambda vid = 0, pid = 0: list(FakeHid([ ( 0x2210, None ) ]).enumerate())
+    return m
+
+
+@pytest.fixture
+def cython(monkeypatch):
+    def install(dev, hidraw = True):
+        monkeypatch.setattr(lbgpsdo, "hid", None)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setitem(sys.modules, "hid", cython_module("hid", None if hidraw else dev))
+        monkeypatch.setitem(sys.modules, "hidraw", cython_module("hidraw", dev) if hidraw else None)
+    return install
+
+
+@pytest.mark.parametrize("hidraw", [ True, False ])
+def test_cython_hidapi_reads_status_and_config(cython, capsys, hidraw):
+    dev = FakeCythonDevice(FakeHidDevice(status = 0x01))
+    cython(dev, hidraw)
+    rc, out, _ = run(capsys, "status", "--json")
+    assert json.loads(out)[0]['status']['sat_lock'] is False
+    rc, out, _ = run(capsys, "detail", "--json")
+    assert rc == 0 and "25000000" in out
+    # 0 would block forever there.
+    assert dev.timeouts and all(t > 0 for t in dev.timeouts)
+
+
+def test_cython_hidapi_negative_result_is_an_error(cython):
+    dev = FakeCythonDevice(FakeHidDevice())
+    dev.send_feature_report = lambda data: -1
+    cython(dev)
+    with lbgpsdo.GPSDODevice.open() as d:
+        d.RETRY_DELAY = 0
+        with pytest.raises(lbgpsdo.GPSDODeviceError) as e:
+            d._send([ 0, 1, 1 ])
+    assert "it broke" in str(e.value)
+
+
+def test_doctor_names_cython_hidapi(cython, capsys, monkeypatch):
+    cython(FakeCythonDevice(FakeHidDevice()))
+    monkeypatch.setattr(os, "access", lambda p, m: True)
+    rc, out, _ = run(capsys, "doctor", "--json")
+    checks = { c['check']: c for c in json.loads(out) }
+    assert "hidraw module" in checks['hidapi']['detail']
+
+
+def test_doctor_udev_rule_matches_vendor_attribute_only(fake, capsys, monkeypatch, tmp_path):
+    real = tmp_path / "usr"
+    real.mkdir()
+    link = tmp_path / "lib"
+    link.symlink_to(real)
+    ( real / "60-clock.rules" ).write_text('SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1dd2", MODE="0660"\n')
+    ( real / "80-disks.rules" ).write_text('ENV{ID_PART_ENTRY_TYPE}=="6a898cc3-1dd2-11b2-99a6-080020736631"\n')
+    monkeypatch.setattr(lbgpsdo, "UDEV_RULE_DIRS", [ str(real), str(link) ])
+    fake()
+    rc, out, _ = run(capsys, "doctor", "--json")
+    rule = [ c for c in json.loads(out) if c['check'] == "udev rule" ][0]
+    assert rule['detail'] == "found %s" % ( real / "60-clock.rules" )
+
+
+def test_doctor_marks_disabled_output(fake, capsys, monkeypatch):
+    dev = FakeHidDevice()
+    dev.state[0] = 0x01
+    fake(( 0x2210, dev ))
+    monkeypatch.setattr(os, "access", lambda p, m: True)
+    rc, out, _ = run(capsys, "doctor", "--json")
+    detail = json.loads(out)[-1]['detail']
+    assert "output 1 25000000 Hz," in detail and "output 2 10000000 Hz (off)" in detail
+
+
+#
+# Antenna supervisor (UBX MON-HW)
+#
+
+def mon_hw(antenna = 2, power = 1, flags = 0x05):
+    p = bytearray(60)
+    struct.pack_into("<HHBBB", p, 16, 95, 4100, antenna, power, flags)
+    p[45] = 12
+    return bytes(p)
+
+
+def test_ubx_mon_hw():
+    m = UBXParser.decode(0x0a, 0x09, mon_hw())
+    assert m == { 'type': "MON-HW", 'noise': 95, 'agc': 4100, 'agc_percent': 50.1, 'antenna': "OK", 'antenna_power': "on",
+                  'rtc_calibrated': True, 'safe_boot': False, 'jamming': "ok", 'crystal_absent': False, 'cw_jamming': 12 }
+    assert UBXParser.decode(0x0a, 0x09, mon_hw(antenna = 4))['antenna'] == "open"
+    assert UBXParser.decode(0x0a, 0x09, mon_hw(antenna = 9))['antenna'] == "9"
+
+
+def test_cli_gps_antenna(fake, capsys):
+    msg = UBXParser.frame(0x0a, 0x09, mon_hw(antenna = 3))
+    dev = FakeHidDevice(status = 0x01, frames = [ bytes([ 1, 0x81 ]) + msg[0:62], bytes([ 1, 0x81 ]) + msg[62:].ljust(62, b"\xff") ])
+    fake(( 0x2211, dev ))
+    rc, out, _ = run(capsys, "gps", "--antenna", "-t", "0.2")
+    assert rc == 0 and "antenna: short, power on" in out
+    assert dev.sent == [ bytes([ 0, 8, 0x0a, 0x09, 0, 0 ]) + bytes(54) ]
+
+
+def test_cli_gps_antenna_needs_force_on_1418(fake, capsys):
+    dev = FakeHidDevice()
+    fake(( 0x2210, dev ))
+    rc, _, err = run(capsys, "gps", "--antenna", "-t", "0")
+    assert rc == 1 and "--force" in err and dev.sent == []
