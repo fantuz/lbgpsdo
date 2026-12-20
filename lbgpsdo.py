@@ -28,7 +28,7 @@ import sys
 import time
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
@@ -121,6 +121,23 @@ def _to_fraction(value, name = 'value'):
         return Fraction(value)
     except (ValueError, ZeroDivisionError, TypeError):
         raise GPSDOConfigurationException({ name: "Invalid frequency %r." % ( value, ) })
+
+
+def _open_error_text(path, error):
+    """
+    Explain why a device node could not be opened.
+    """
+
+    import os
+    text = "Cannot open %s: %s." % ( path, error )
+    if os.path.exists(path) and not os.access(path, os.R_OK | os.W_OK):
+        text += (" You have no read/write permission on it. Install "
+                 "99-lbgpsdo.rules into /etc/udev/rules.d, reload udev and "
+                 "replug the device, or join the group that owns the device "
+                 "node. Run 'lbgpsdo doctor' for a full check.")
+    else:
+        text += " Run 'lbgpsdo doctor' for a full check."
+    return text
 
 
 def _fraction_json(value):
@@ -748,6 +765,14 @@ class GPSDO(object):
         if best is None:
             raise GPSDOConfigurationException({ 'fout1': "No exact divider settings found for the requested frequencies." })
 
+        # Independent check of the result with the normal validation code,
+        # so a solver bug can never hand out an inexact or invalid plan.
+        check = GPSDO()
+        check.update(out1 = True, out2 = True, **best[1])
+        freq, errdict, errflag = check.freqplan()
+        if errflag or freq['fout1'] != fout1 or freq['fout2'] != (fout2 if fout2 is not None else fout1):
+            raise AssertionError("compute produced an invalid plan %r: %r" % ( best[1], errdict ))
+
         return best[1]
 
 
@@ -1048,6 +1073,7 @@ class UBXParser(object):
             ( itow, year, month, day, hour, minute, second, valid, tacc, nano,
               fixtype, flags, flags2, numsv, lon, lat, height, hmsl, hacc, vacc ) = \
                 struct.unpack("<IHBBBBBBIiBBBBiiiiII", payload[0:48])
+            pdop = struct.unpack("<H", payload[76:78])[0] * 0.01
             return \
             {
                 'type':       "NAV-PVT",
@@ -1065,6 +1091,7 @@ class UBXParser(object):
                 'alt_msl_m':  hmsl / 1000,
                 'h_acc_m':    hacc / 1000,
                 'v_acc_m':    vacc / 1000,
+                'pdop':       round(pdop, 2),
             }
 
         if msg_class == 0x01 and msg_id == 0x35 and len(payload) >= 8:
@@ -1077,12 +1104,14 @@ class UBXParser(object):
                 gnss, svid, cno, elev, azim, prres, flags = struct.unpack("<BBBbhhI", payload[o:o + 12])
                 sats.append(
                 {
-                    'gnss':   cls.GNSS_NAMES.get(gnss, str(gnss)),
-                    'svid':   svid,
-                    'cno':    cno,
-                    'elev':   elev,
-                    'azim':   azim,
-                    'used':   bool(flags & 0x08),
+                    'gnss':    cls.GNSS_NAMES.get(gnss, str(gnss)),
+                    'svid':    svid,
+                    'cno':     cno,
+                    'elev':    elev,
+                    'azim':    azim,
+                    'used':    bool(flags & 0x08),
+                    'quality': flags & 0x07,
+                    'healthy': ( flags >> 4 ) & 0x03 == 1,
                 })
             return { 'type': "NAV-SAT", 'itow_ms': struct.unpack("<I", payload[0:4])[0], 'satellites': sats }
 
@@ -1098,12 +1127,80 @@ class UBXParser(object):
                 'freq_acc_psps':   facc,
             }
 
+        if msg_class == 0x01 and msg_id == 0x03 and len(payload) >= 16:
+            itow, gpsfix, flags, fixstat, flags2, ttff, msss = struct.unpack("<IBBBBII", payload[0:16])
+            return \
+            {
+                'type':     "NAV-STATUS",
+                'itow_ms':  itow,
+                'fix_type': gpsfix,
+                'fix':      cls.FIX_NAMES.get(gpsfix, "unknown"),
+                'fix_ok':   bool(flags & 0x01),
+                'ttff_ms':  ttff,
+                'uptime_ms': msss,
+            }
+
+        if msg_class == 0x01 and msg_id == 0x04 and len(payload) >= 18:
+            v = struct.unpack("<IHHHHHHH", payload[0:18])
+            return dict(zip(( 'itow_ms', 'gdop', 'pdop', 'tdop', 'vdop', 'hdop', 'ndop', 'edop' ),
+                            ( v[0], ) + tuple(round(x * 0.01, 2) for x in v[1:])), type = "NAV-DOP")
+
+        if msg_class == 0x01 and msg_id == 0x21 and len(payload) >= 20:
+            itow, tacc, nano, year, month, day, hour, minute, second, valid = struct.unpack("<IIiHBBBBBB", payload[0:20])
+            return \
+            {
+                'type':        "NAV-TIMEUTC",
+                'itow_ms':     itow,
+                'utc':         "%04d-%02d-%02dT%02d:%02d:%02d.%09dZ" % ( year, month, day, hour, minute, second, max(nano, 0) ),
+                'time_acc_ns': tacc,
+                'utc_valid':   bool(valid & 0x04),
+            }
+
         if msg_class == 0x0a and msg_id == 0x04 and len(payload) >= 40:
             text = lambda b: b.split(b"\0", 1)[0].decode('ascii', 'replace').strip()
             ext = [ text(payload[o:o + 30]) for o in range(40, len(payload) - 29, 30) ]
             return { 'type': "MON-VER", 'sw_version': text(payload[0:30]), 'hw_version': text(payload[30:40]), 'extensions': ext }
 
         return { 'type': "UBX-%02X-%02X" % ( msg_class, msg_id ), 'payload': payload.hex() }
+
+
+    @staticmethod
+    def summary(messages):
+        """
+        Condense the latest decoded messages into a short receiver summary:
+        fix, satellites tracked and used per constellation, signal levels
+        and time accuracy. `messages` maps message type to message.
+        """
+
+        result = {}
+        pvt = messages.get("NAV-PVT")
+        if pvt:
+            for k in ( 'utc', 'fix', 'fix_ok', 'num_sv', 'lat', 'lon', 'alt_msl_m', 'h_acc_m', 'time_acc_ns', 'pdop' ):
+                result[k] = pvt[k]
+        sat = messages.get("NAV-SAT")
+        if sat:
+            sats = sat['satellites']
+            used = [ x for x in sats if x['used'] ]
+            per = {}
+            for x in sats:
+                e = per.setdefault(x['gnss'], { 'tracked': 0, 'used': 0 })
+                e['tracked'] += 1
+                e['used'] += 1 if x['used'] else 0
+            result['satellites'] = \
+            {
+                'tracked':        len(sats),
+                'used':           len(used),
+                'per_system':     per,
+                'cno_used_mean':  round(sum(x['cno'] for x in used) / len(used), 1) if used else None,
+                'cno_max':        max(( x['cno'] for x in sats ), default = None),
+            }
+        clock = messages.get("NAV-CLOCK")
+        if clock:
+            result['receiver_clock'] = { k: clock[k] for k in ( 'clock_bias_ns', 'clock_drift_nsps', 'time_acc_ns', 'freq_acc_psps' ) }
+        ver = messages.get("MON-VER")
+        if ver:
+            result['receiver'] = { 'sw_version': ver['sw_version'], 'hw_version': ver['hw_version'] }
+        return result
 
 
 
@@ -1250,9 +1347,42 @@ class GPSDODevice(GPSDO):
         try:
             self.device = _hid().Device(path = dinfo['path'])
         except Exception as e:
-            raise GPSDODeviceError(
-                "Cannot open %s: %s (check the udev rule and your group "
-                "membership, see README)" % ( self.path, e ))
+            raise GPSDODeviceError(_open_error_text(self.path, e))
+
+
+    # Transfers are retried this many times before an error is raised. The
+    # firmware occasionally answers a request with a protocol error when it
+    # is busy, e.g. right after a configuration change.
+    RETRIES = 3
+    RETRY_DELAY = 0.05
+
+    # Pause between consecutive configuration commands.
+    COMMAND_DELAY = 0.01
+
+    def _transfer(self, what, method, *args):
+        if self.device is None:
+            raise GPSDODeviceError("Device %s is closed" % self.path)
+        error = None
+        for attempt in range(self.RETRIES):
+            try:
+                return getattr(self.device, method)(*args)
+            except Exception as e:
+                error = e
+                time.sleep(self.RETRY_DELAY * (attempt + 1))
+        raise GPSDODeviceError("%s on %s failed after %d attempts: %s (device unplugged?)" %
+                               ( what, self.path, self.RETRIES, error ))
+
+
+    def _send(self, buf):
+        self._transfer("Sending a command", "send_feature_report", bytes(buf))
+
+
+    def _get(self, report_id, size):
+        return self._transfer("Reading the configuration", "get_feature_report", report_id, size)
+
+
+    def _read(self, size, timeout_ms):
+        return self._transfer("Reading a report", "read", size, timeout_ms)
 
 
     def close(self):
@@ -1260,9 +1390,11 @@ class GPSDODevice(GPSDO):
         Close the device. The instance cannot be used afterwards.
         """
 
-        if self.device is not None:
-            self.device.close()
-            self.device = None
+        if getattr(self, 'device', None) is not None:
+            try:
+                self.device.close()
+            finally:
+                self.device = None
 
 
     def __enter__(self):
@@ -1306,7 +1438,7 @@ class GPSDODevice(GPSDO):
         if timeout_ms is None:
             timeout_ms = self.STATUS_TIMEOUT_MS
 
-        buf = self.device.read(64, timeout_ms)
+        buf = self._read(64, timeout_ms)
         if not buf or len(buf) < 2:
             raise GPSDOTimeout("No status report from %s within %d ms" % ( self.path, timeout_ms ))
 
@@ -1338,7 +1470,7 @@ class GPSDODevice(GPSDO):
         :rtype: dict
         """
 
-        buf = self.device.get_feature_report(9, 60)
+        buf = self._get(9, 60)
 
         result = {}
         result['out1']   = bool(buf[0] & self.OUTPUT1)
@@ -1458,24 +1590,26 @@ class GPSDODevice(GPSDO):
             buf[16:19] = struct.pack("<I", self.nc2_ls - 1)[0:3]
             buf[19:20] = struct.pack("<B", self.skew      )[0:1]
             buf[20:21] = struct.pack("<B", self.bw        )[0:1]
-            self.device.send_feature_report(bytes(buf))
+            self._send(buf)
 
         # Upload drive level.
         if update_level:
+            time.sleep(self.COMMAND_DELAY)
             buf = 60 * [ 0 ]
             buf[0] = 0 # Report ID must be zero
             buf[1] = self._COMMAND_LEVEL
             buf[2] = self.level
-            self.device.send_feature_report(bytes(buf))
+            self._send(buf)
 
         # Upload output settings.
         if update_output:
+            time.sleep(self.COMMAND_DELAY)
             buf = 60 * [ 0 ]
             buf[0]  = 0 # Report ID must be zero
             buf[1]  = self._COMMAND_OUTPUT
             buf[2] |= self.OUTPUT1 if self.out1 else 0
             buf[2] |= self.OUTPUT2 if self.out2 else 0
-            self.device.send_feature_report(bytes(buf))
+            self._send(buf)
 
 
     def identify(self, output):
@@ -1494,7 +1628,26 @@ class GPSDODevice(GPSDO):
         buf[0] = 0 # Report ID must be zero
         buf[1] = self._COMMAND_IDENTIFY
         buf[2] = output
-        self.device.send_feature_report(bytes(buf))
+        self._send(buf)
+
+
+    def backup_meta(self):
+        """
+        Device details stored with a backup, for reference only.
+        """
+
+        freq = self.freqplan()[0]
+        return \
+        {
+            'serial':   self.serial,
+            'usb_id':   "%04x:%04x" % ( self.vid, self.pid ),
+            'model':    self.model,
+            'firmware': "%d.%d" % ( self.version_major, self.version_minor ),
+            'fout1':    _fraction_json(freq['fout1']),
+            'fout2':    _fraction_json(freq['fout2']),
+            'saved':    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            'tool':     "lbgpsdo " + __version__,
+        }
 
 
     def info(self, status = True, config = True):
@@ -1562,14 +1715,14 @@ class GPSDODevice(GPSDO):
             buf[0] = 0 # Report ID must be zero
             buf[1] = op
             buf[2:2 + len(payload)] = payload
-            self.device.send_feature_report(bytes(buf))
+            self._send(buf)
             time.sleep(0.01)
 
         command(self._COMMAND_NAV_STREAM, [ 0x04 ])
         for _ in range(2):
             try:
-                self.device.get_feature_report(9, 60)
-            except Exception:
+                self._get(9, 60)
+            except GPSDODeviceError:
                 pass
 
         # UBX CFG-MSG (class 0x06, id 0x01, 8 byte payload) for NAV-SAT,
@@ -1590,7 +1743,7 @@ class GPSDODevice(GPSDO):
         buf[0] = 0
         buf[1] = self._COMMAND_UBX_WRAP
         buf[2:6] = [ 0x0a, 0x04, 0x00, 0x00 ]
-        self.device.send_feature_report(bytes(buf))
+        self._send(buf)
 
 
     def read_gps(self, duration = 3.0, callback = None):
@@ -1614,7 +1767,7 @@ class GPSDODevice(GPSDO):
         deadline = None if duration is None else time.monotonic() + duration
 
         while deadline is None or time.monotonic() < deadline:
-            buf = self.device.read(64, 200)
+            buf = self._read(64, 200)
             if not buf or len(buf) < 2:
                 continue
             reports += 1
@@ -1638,6 +1791,7 @@ class GPSDODevice(GPSDO):
                 'pll_lock':   self.pll_lock,
             },
             'messages': latest,
+            'summary':  UBXParser.summary(latest),
             'stats':    dict(parser.stats, reports = reports, ubx_reports = ubx_reports),
         }
 
@@ -1697,6 +1851,544 @@ class GPSDODevice(GPSDO):
             result += "\n"
 
         return result
+
+
+#
+# Presets
+#
+# A preset either names target frequencies, which are turned into divider
+# settings by `GPSDO.solve()` when it is applied, or holds a complete
+# configuration as written by the `backup` command.
+#
+# Both outputs share the oscillator and N1_HS, so not every pair works:
+# 10 MHz together with 28.8 MHz, for example, has no exact solution.
+#
+
+PRESETS = \
+{
+    '10m':      { 'f1': 10000000,                  'description': "10 MHz on output 1 and 2 (common lab and SDR reference)" },
+    '10m-25m':  { 'f1': 10000000, 'f2': 25000000,  'description': "10 MHz on output 1, 25 MHz on output 2" },
+    '10m-27m':  { 'f1': 10000000, 'f2': 27000000,  'description': "10 MHz on output 1, 27 MHz on output 2" },
+    '25m':      { 'f1': 25000000,                  'description': "25 MHz on output 1 and 2" },
+    '27m':      { 'f1': 27000000,                  'description': "27 MHz on output 1 and 2" },
+    '28m8':     { 'f1': 28800000,                  'description': "28.8 MHz on output 1 and 2 (RTL-SDR clock)" },
+    '1m':       { 'f1': 1000000,                   'description': "1 MHz on output 1 and 2" },
+}
+
+
+def preset_dir():
+    """
+    Directory for user presets: $LBGPSDO_PRESETS, else
+    $XDG_CONFIG_HOME/lbgpsdo/presets, else ~/.config/lbgpsdo/presets.
+    """
+
+    import os
+    if os.environ.get('LBGPSDO_PRESETS'):
+        return os.environ['LBGPSDO_PRESETS']
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "lbgpsdo", "presets")
+
+
+def _valid_preset_name(name):
+    import re
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", name or ""):
+        raise GPSDOConfigurationException({ 'preset': "Preset names may only contain letters, digits, '.', '_' and '-'." })
+    return name
+
+
+def list_presets():
+    """
+    Returns all presets as { name: { 'source': 'builtin'|path, ... } }.
+    User presets override built-in presets of the same name.
+    """
+
+    import os
+    result = { name: dict(p, source = "builtin") for name, p in PRESETS.items() }
+    directory = preset_dir()
+    if os.path.isdir(directory):
+        for fn in sorted(os.listdir(directory)):
+            if not fn.endswith(".json"):
+                continue
+            path = os.path.join(directory, fn)
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+            except (OSError, ValueError) as e:
+                result[fn[:-5]] = { 'source': path, 'error': str(e) }
+                continue
+            if isinstance(data, dict):
+                result[fn[:-5]] = dict(data, source = path)
+    return result
+
+
+def load_preset(name):
+    """
+    Returns the preset `name` (user preset first, then built-in).
+
+    :raises: :class:`GPSDOConfigurationException`: unknown or broken preset.
+    """
+
+    presets = list_presets()
+    if name not in presets:
+        raise GPSDOConfigurationException({ 'preset': "Unknown preset %r. Known presets: %s." % ( name, ", ".join(sorted(presets)) ) })
+    p = presets[name]
+    if 'error' in p:
+        raise GPSDOConfigurationException({ 'preset': "Preset %r cannot be read: %s" % ( name, p['error'] ) })
+    return p
+
+
+def save_preset(name, data):
+    """
+    Store `data` as user preset `name` and return the file path.
+    """
+
+    import os
+    _valid_preset_name(name)
+    directory = preset_dir()
+    os.makedirs(directory, exist_ok = True)
+    path = os.path.join(directory, name + ".json")
+    _write_json_atomic(path, data)
+    return path
+
+
+def apply_preset(gpsdo, preset):
+    """
+    Apply a preset to a `GPSDO` instance.
+
+    A frequency preset ('f1', optional 'f2' and 'fin') is solved; output 1
+    is enabled, output 2 is enabled when 'f2' is given. A configuration
+    preset (dividers as written by `backup`) is loaded as it is.
+    """
+
+    if 'f1' in preset:
+        fin = preset.get('fin', None)
+        gpsdo.compute(preset['f1'], preset.get('f2'), fin = fin)
+        gpsdo.update(out1 = True)
+        if preset.get('f2') is not None:
+            gpsdo.update(out2 = True)
+        if 'level' in preset:
+            gpsdo.update(level = preset['level'])
+    else:
+        gpsdo.update(**config_from_json(preset))
+
+
+CONFIG_KEYS = ( 'out1', 'out2', 'level', 'fin', 'n3', 'n2_hs', 'n2_ls', 'n1_hs', 'nc1_ls', 'nc2_ls', 'skew', 'bw' )
+
+
+def config_from_json(data):
+    """
+    Extract and type-check the configuration keys of a backup file.
+
+    Unknown keys (like 'meta') are ignored. Booleans are rejected where an
+    integer is expected, so a hand edited file can't sneak `true` in as 1.
+    """
+
+    if not isinstance(data, dict):
+        raise GPSDOConfigurationException({ 'file': "A configuration file must contain a JSON object." })
+
+    result = {}
+    errdict = {}
+    for key in CONFIG_KEYS:
+        if key not in data:
+            continue
+        value = data[key]
+        if key in ( 'out1', 'out2' ):
+            if not isinstance(value, bool):
+                errdict[key] = "%s must be true or false." % key
+                continue
+        elif isinstance(value, bool) or not isinstance(value, int):
+            errdict[key] = "%s must be an integer." % key
+            continue
+        result[key] = value
+    if errdict:
+        raise GPSDOConfigurationException(errdict)
+    return result
+
+
+def _write_json_atomic(path, data):
+    """
+    Write JSON to `path` through a temporary file and rename, so a crash or
+    full disk never leaves a half written file behind.
+    """
+
+    import os
+    import tempfile
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix = ".lbgpsdo-", dir = directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent = 2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+#
+# Monitor
+#
+
+class Monitor(object):
+    """
+    Periodically samples all matching devices and reports lock changes.
+
+    Devices are opened once and kept open. A device that disappears is
+    reported as down and reopened when it comes back, so the monitor keeps
+    running across unplugging and USB resets.
+    """
+
+    def __init__(self, serial = None, device = None):
+        self.serial = serial
+        self.device = device
+        self.open = {}          # path -> GPSDODevice
+        self.state = {}         # serial -> last sample
+        self.counters = {}      # serial -> { 'lock_lost': n, 'samples': n }
+
+    def close(self):
+        for d in self.open.values():
+            d.close()
+        self.open = {}
+
+    def _devices(self):
+        try:
+            present = { d['path'].decode(): d for d in GPSDODevice.filter(serial = self.serial, device = self.device) }
+        except GPSDODeviceError:
+            present = {}
+        for path in list(self.open):
+            if path not in present:
+                self.open.pop(path).close()
+        for path, dinfo in present.items():
+            if path not in self.open:
+                try:
+                    self.open[path] = GPSDODevice(dinfo)
+                except GPSDODeviceError:
+                    continue
+        return list(self.open.items())
+
+    def sample(self):
+        """
+        Take one sample of every device.
+
+        :returns: (samples, events) - a list of per-device samples and a list
+                  of events (lock lost or regained, loss count increased,
+                  device found or lost).
+        :rtype: (list of dict, list of dict)
+        """
+
+        now = time.time()
+        samples = []
+        events = []
+        seen = set()
+
+        for path, d in self._devices():
+            s = { 'time': now, 'serial': d.serial, 'path': path, 'model': d.model,
+                  'usb_id': "%04x:%04x" % ( d.vid, d.pid ),
+                  'firmware': "%d.%d" % ( d.version_major, d.version_minor ) }
+            try:
+                st = d.read_status()
+                d.read_config()
+                freq = d.freqplan()[0]
+                s.update(up = True, sat_lock = st['sat_lock'], pll_lock = st['pll_lock'],
+                         locked = st['sat_lock'] and st['pll_lock'], loss_count = st['loss_count'],
+                         out1 = d.out1, out2 = d.out2,
+                         fout1 = float(freq['fout1']) if freq['fout1'] is not None else None,
+                         fout2 = float(freq['fout2']) if freq['fout2'] is not None else None)
+            except GPSDODeviceError as e:
+                s.update(up = False, error = str(e))
+                self.open.pop(path, None)
+                d.close()
+            samples.append(s)
+            seen.add(d.serial)
+            events.extend(self._events(s))
+
+        for serial, last in list(self.state.items()):
+            if serial not in seen and last.get('up'):
+                gone = dict(last, up = False, time = now, error = "device not found")
+                events.extend(self._events(gone))
+                samples.append(gone)
+
+        return samples, events
+
+    def _events(self, s):
+        serial = s['serial']
+        last = self.state.get(serial)
+        c = self.counters.setdefault(serial, { 'lock_lost': 0, 'samples': 0 })
+        c['samples'] += 1
+        out = []
+
+        def ev(kind, text):
+            out.append({ 'time': s['time'], 'serial': serial, 'event': kind, 'message': text })
+
+        if last is None or last.get('up') != s['up']:
+            if s['up']:
+                ev("device_up", "device available")
+            elif last is not None:
+                ev("device_down", s.get('error', "device lost"))
+        if s['up'] and last is not None and last.get('up'):
+            for key, name in ( ( 'sat_lock', "GPS lock" ), ( 'pll_lock', "PLL lock" ) ):
+                if last[key] and not s[key]:
+                    ev(key + "_lost", name + " lost")
+                elif not last[key] and s[key]:
+                    ev(key + "_regained", name + " regained")
+            if last['locked'] and not s['locked']:
+                c['lock_lost'] += 1
+            if s['loss_count'] != last['loss_count']:
+                ev("loss_count_changed", "GPS loss count %d -> %d" % ( last['loss_count'], s['loss_count'] ))
+            for key in ( 'fout1', 'fout2', 'out1', 'out2' ):
+                if s[key] != last[key]:
+                    ev("config_changed", "%s changed from %s to %s" % ( key, last[key], s[key] ))
+        if s['up'] or last is None:
+            self.state[serial] = s
+        else:
+            self.state[serial] = dict(last, up = False, error = s.get('error'))
+        return out
+
+    def prometheus(self):
+        """
+        Current state in the Prometheus text exposition format.
+        """
+
+        def esc(v):
+            return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+        lines = []
+        def metric(name, help_text, kind, rows):
+            lines.append("# HELP %s %s" % ( name, help_text ))
+            lines.append("# TYPE %s %s" % ( name, kind ))
+            for labels, value in rows:
+                lab = ",".join('%s="%s"' % ( k, esc(v) ) for k, v in labels.items())
+                lines.append("%s{%s} %s" % ( name, lab, repr(float(value)) if isinstance(value, float) else int(value) ))
+
+        st = sorted(self.state.items())
+        up = [ ( s, x ) for s, x in st if x.get('up') ]
+        metric("lbgpsdo_up", "Device reachable (1) or not (0)", "gauge",
+               [ ( { 'serial': s }, 1 if x.get('up') else 0 ) for s, x in st ])
+        metric("lbgpsdo_info", "Device identity", "gauge",
+               [ ( { 'serial': s, 'model': x['model'], 'usb_id': x['usb_id'], 'firmware': x['firmware'] }, 1 ) for s, x in st ])
+        metric("lbgpsdo_sat_locked", "GPS receiver has a fix (1) or not (0)", "gauge",
+               [ ( { 'serial': s }, x['sat_lock'] ) for s, x in up ])
+        metric("lbgpsdo_pll_locked", "PLL locked (1) or not (0)", "gauge",
+               [ ( { 'serial': s }, x['pll_lock'] ) for s, x in up ])
+        metric("lbgpsdo_locked", "GPS and PLL both locked", "gauge",
+               [ ( { 'serial': s }, x['locked'] ) for s, x in up ])
+        metric("lbgpsdo_loss_count", "GPS signal loss count reported by the device", "gauge",
+               [ ( { 'serial': s }, x['loss_count'] ) for s, x in up ])
+        metric("lbgpsdo_output_enabled", "Output driver enabled", "gauge",
+               [ ( { 'serial': s, 'output': o }, x['out' + o] ) for s, x in up for o in ( "1", "2" ) ])
+        metric("lbgpsdo_output_frequency_hz", "Configured output frequency", "gauge",
+               [ ( { 'serial': s, 'output': o }, x['fout' + o] ) for s, x in up for o in ( "1", "2" ) if x['fout' + o] is not None ])
+        metric("lbgpsdo_lock_lost_total", "Times the lock was lost since the monitor started", "counter",
+               [ ( { 'serial': s }, self.counters.get(s, {}).get('lock_lost', 0) ) for s, x in st ])
+        metric("lbgpsdo_last_sample_timestamp_seconds", "Time of the last sample", "gauge",
+               [ ( { 'serial': s }, float(x['time']) ) for s, x in st ])
+        return "\n".join(lines) + "\n"
+
+
+def _start_metrics_server(listen, monitor):
+    import http.server
+    import threading
+
+    host, _, port = listen.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.split("?")[0] not in ( "/metrics", "/" ):
+                self.send_error(404)
+                return
+            body = monitor.prometheus().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(( host, int(port) ), Handler)
+    thread = threading.Thread(target = server.serve_forever, daemon = True)
+    thread.start()
+    return server
+
+
+def command_monitor(args):
+    monitor = Monitor(serial = args.serial, device = args.device)
+    server = _start_metrics_server(args.listen, monitor) if args.listen else None
+    n = 0
+    try:
+        while True:
+            samples, events = monitor.sample()
+            n += 1
+
+            if args.prometheus_file:
+                _write_text_atomic(args.prometheus_file, monitor.prometheus())
+
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if args.json:
+                for e in events:
+                    sys.stdout.write(json.dumps(e) + "\n")
+                if not args.changes_only:
+                    for s in samples:
+                        sys.stdout.write(json.dumps(s) + "\n")
+            else:
+                for e in events:
+                    sys.stdout.write("%s %-10s %s\n" % ( stamp, e['serial'], e['message'] ))
+                if not args.changes_only:
+                    for s in samples:
+                        if s.get('up'):
+                            sys.stdout.write("%s %-10s SAT %-8s PLL %-8s loss %d  out1 %s  out2 %s\n" % \
+                                ( stamp, s['serial'],
+                                  "locked" if s['sat_lock'] else "UNLOCKED",
+                                  "locked" if s['pll_lock'] else "UNLOCKED",
+                                  s['loss_count'],
+                                  "%.0f Hz" % s['fout1'] if s['out1'] and s['fout1'] else "off",
+                                  "%.0f Hz" % s['fout2'] if s['out2'] and s['fout2'] else "off" ))
+                        else:
+                            sys.stdout.write("%s %-10s DOWN: %s\n" % ( stamp, s['serial'], s.get('error', "") ))
+                if not samples and n == 1:
+                    sys.stdout.write("%s no device found, waiting\n" % stamp)
+            sys.stdout.flush()
+
+            if args.count and n >= args.count:
+                break
+            time.sleep(args.interval)
+    finally:
+        monitor.close()
+        if server is not None:
+            server.shutdown()
+
+    if args.count:
+        states = list(monitor.state.values())
+        return 0 if states and all(s.get('locked') for s in states) else 3
+    return 0
+
+
+def _write_text_atomic(path, text):
+    import os
+    import tempfile
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix = ".lbgpsdo-", dir = directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+#
+# Doctor
+#
+
+UDEV_RULE_DIRS = [ "/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d" ]
+
+
+def doctor():
+    """
+    Check everything needed to use a device and explain what is missing.
+
+    :returns: List of checks, each { 'check', 'status' ('ok'|'warn'|'fail'), 'detail' }.
+    :rtype: list of dict
+    """
+
+    import os
+    import platform
+    checks = []
+
+    def add(check, status, detail):
+        checks.append({ 'check': check, 'status': status, 'detail': detail })
+
+    add("python", "ok" if sys.version_info >= ( 3, 9 ) else "warn", "Python %s" % platform.python_version())
+
+    try:
+        _hid()
+        add("hidapi", "ok", "python 'hid' package and hidapi library loaded")
+    except GPSDODeviceError as e:
+        add("hidapi", "fail", "%s. Install the hidapi library (Debian/Ubuntu: apt install libhidapi-hidraw0) and 'pip install hid'." % e)
+        return checks
+
+    rules = []
+    for directory in UDEV_RULE_DIRS:
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for fn in names:
+            path = os.path.join(directory, fn)
+            try:
+                with open(path) as f:
+                    if "1dd2" in f.read():
+                        rules.append(path)
+            except OSError:
+                pass
+    if rules:
+        add("udev rule", "ok", "found " + ", ".join(rules))
+    elif sys.platform.startswith("linux"):
+        add("udev rule", "warn", "no udev rule for vendor 1dd2 found; without it only root can open the device. "
+                                 "Copy 99-lbgpsdo.rules to /etc/udev/rules.d and run 'udevadm control --reload-rules && udevadm trigger'.")
+
+    try:
+        devices = list(GPSDODevice.enumerate())
+    except Exception as e:
+        add("devices", "fail", "enumerating HID devices failed: %s" % e)
+        return checks
+
+    if not devices:
+        add("devices", "warn", "no Leo Bodnar GPS Reference Clock found (USB IDs %s). Check the cable; 'lsusb | grep 1dd2' lists it if the USB side works." %
+            ", ".join("%04x:%04x" % u for u in USBIDS))
+        return checks
+
+    for dinfo in devices:
+        path = dinfo['path'].decode()
+        name = "device %s (%s)" % ( dinfo['serial_number'], path )
+        if os.path.exists(path) and not os.access(path, os.R_OK | os.W_OK):
+            try:
+                import grp
+                st = os.stat(path)
+                group = grp.getgrgid(st.st_gid).gr_name
+                mode = oct(st.st_mode & 0o777)
+            except (ImportError, KeyError, OSError):
+                group, mode = "?", "?"
+            add(name, "fail", "no read/write permission (owner group %s, mode %s). Join that group or install the udev rule, then log in again." % ( group, mode ))
+            continue
+        try:
+            with GPSDODevice(dinfo) as d:
+                st = d.read_status()
+                d.read_config()
+                freq = d.freqplan()[0]
+            add(name, "ok" if st['sat_lock'] and st['pll_lock'] else "warn",
+                "%s, firmware %d.%d, GPS %s, PLL %s, loss count %d, output 1 %s, output 2 %s" % \
+                ( MODELS.get(dinfo['product_id'], "unknown model"),
+                  ( dinfo['release_number'] >> 8 ), dinfo['release_number'] & 0xff,
+                  "locked" if st['sat_lock'] else "NOT locked",
+                  "locked" if st['pll_lock'] else "NOT locked",
+                  st['loss_count'],
+                  "%.0f Hz" % freq['fout1'] if freq['fout1'] is not None else "?",
+                  "%.0f Hz" % freq['fout2'] if freq['fout2'] is not None else "?" ))
+        except GPSDODeviceError as e:
+            add(name, "fail", str(e))
+
+    return checks
+
+
+def command_doctor(args):
+    checks = doctor()
+    if args.json:
+        _emit_json(checks)
+    else:
+        for c in checks:
+            sys.stdout.write("[%-4s] %-28s %s\n" % ( c['status'].upper(), c['check'], c['detail'] ))
+    return 1 if any(c['status'] == "fail" for c in checks) else 0
 
 
 
@@ -1821,18 +2513,51 @@ def command_modify(args):
     return 0
 
 
+def _store_config(d, path, ignore_freq_limits):
+    """
+    Write the configuration of `d` (with device details if it is a device)
+    to `path`, or to stdout if `path` is "-".
+    """
+
+    data = d.asdict(ignore_freq_limits = ignore_freq_limits)
+    if isinstance(d, GPSDODevice):
+        data['meta'] = d.backup_meta()
+    if path == "-":
+        _emit_json(data)
+    else:
+        _write_json_atomic(path, data)
+
+
+def _load_config(fileobj, d = None):
+    """
+    Read a configuration file. Warn on stderr if it was saved from another
+    device than `d`.
+    """
+
+    try:
+        data = json.load(fileobj)
+    except ValueError as e:
+        raise GPSDOConfigurationException({ 'file': "%s is not valid JSON: %s" % ( getattr(fileobj, 'name', "input"), e ) })
+    config = config_from_json(data)
+    meta = data.get('meta') if isinstance(data.get('meta'), dict) else {}
+    if isinstance(d, GPSDODevice) and meta.get('serial') not in ( None, d.serial ):
+        sys.stderr.write("Note: this configuration was saved from device %s, writing it to %s.\n" % ( meta['serial'], d.serial ))
+    return config
+
+
 def command_backup(args):
     with GPSDODevice.open(serial = args.serial, device = args.device) as d:
         d.read()
-        sys.stdout.write(d.infotext(show_status = args.show_status, show_freq = args.show_freq))
-        json.dump(d.asdict(ignore_freq_limits = args.ignore_freq_limits),
-                  args.output_file, indent = 2)
+        if args.output_file != "-":
+            sys.stdout.write(d.infotext(show_status = args.show_status, show_freq = args.show_freq))
+        _store_config(d, args.output_file, args.ignore_freq_limits)
     return 0
 
 
 def command_restore(args):
     with GPSDODevice.open(serial = args.serial, device = args.device) as d:
-        d.update(**json.load(args.input_file))
+        d.read()
+        d.update(**_load_config(args.input_file, d))
         if not args.json:
             sys.stdout.write(d.infotext(show_status = False, show_freq = args.show_freq))
         result = _write_device(d, args)
@@ -1863,7 +2588,7 @@ def _analyze_like(args, apply):
         if args.input_device:
             d.read()
         elif args.input_file:
-            d.update(**json.load(args.input_file))
+            d.update(**_load_config(args.input_file, d))
 
         extra = apply(d) or {}
 
@@ -1874,9 +2599,8 @@ def _analyze_like(args, apply):
         if args.output_device:
             result = _write_device(d, args)
         elif args.output_file and not getattr(args, 'pretend', False):
-            json.dump(d.asdict(ignore_freq_limits = args.ignore_freq_limits),
-                      args.output_file, indent = 2)
-            result['file'] = args.output_file.name
+            _store_config(d, args.output_file, args.ignore_freq_limits)
+            result['file'] = args.output_file
 
         if args.json:
             _emit_json(dict(d.plan(), **extra, **result))
@@ -1905,6 +2629,57 @@ def command_compute(args):
         return {}
 
     return _analyze_like(args, apply)
+
+
+def command_preset(args):
+    if args.action == 'list':
+        presets = list_presets()
+        if args.json:
+            _emit_json(presets)
+        else:
+            for name, p in sorted(presets.items()):
+                if 'error' in p:
+                    text = "unreadable: %s" % p['error']
+                elif 'f1' in p:
+                    text = p.get('description') or "f1 %s Hz%s" % ( p['f1'], ", f2 %s Hz" % p['f2'] if p.get('f2') else "" )
+                else:
+                    text = p.get('description') or "saved configuration"
+                sys.stdout.write("%-12s %-8s %s\n" % ( name, "builtin" if p['source'] == "builtin" else "user", text ))
+            sys.stdout.write("\nUser presets are read from %s\n" % preset_dir())
+        return 0
+
+    if not args.name:
+        raise GPSDOConfigurationException({ 'preset': "The %s action needs a preset name." % args.action })
+
+    if args.action == 'save':
+        _valid_preset_name(args.name)
+        with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+            d.read()
+            data = d.asdict(ignore_freq_limits = args.ignore_freq_limits)
+            data['meta'] = d.backup_meta()
+        if args.description:
+            data['description'] = args.description
+        path = save_preset(args.name, data)
+        if args.json:
+            _emit_json({ 'ok': True, 'preset': args.name, 'file': path })
+        else:
+            sys.stdout.write("Saved preset %s to %s\n" % ( args.name, path ))
+        return 0
+
+    preset = load_preset(args.name)
+
+    if args.action == 'show':
+        g = GPSDO()
+        apply_preset(g, preset)
+        if args.json:
+            _emit_json(dict(g.plan(), preset = preset))
+        else:
+            sys.stdout.write("Preset %s: %s\n\n" % ( args.name, preset.get('description', "") ))
+            sys.stdout.write(g.infotext())
+        return 0
+
+    # apply
+    return _analyze_like(args, lambda d: apply_preset(d, preset))
 
 
 def command_gps(args):
@@ -1953,6 +2728,12 @@ def _format_ubx(msg):
     if t == "NAV-CLOCK":
         return "receiver clock: bias %d ns  drift %d ns/s  tAcc %d ns  fAcc %d ps/s\n" % \
             ( msg['clock_bias_ns'], msg['clock_drift_nsps'], msg['time_acc_ns'], msg['freq_acc_psps'] )
+    if t == "NAV-STATUS":
+        return "fix status: %s  ok %s  time to first fix %.1f s\n" % ( msg['fix'], msg['fix_ok'], msg['ttff_ms'] / 1000 )
+    if t == "NAV-DOP":
+        return "DOP: geometric %.2f  position %.2f  time %.2f\n" % ( msg['gdop'], msg['pdop'], msg['tdop'] )
+    if t == "NAV-TIMEUTC":
+        return "UTC %s  accuracy %d ns  valid %s\n" % ( msg['utc'], msg['time_acc_ns'], msg['utc_valid'] )
     if t == "MON-VER":
         return "u-blox receiver: SW %s  HW %s  %s\n" % ( msg['sw_version'], msg['hw_version'], " | ".join(msg['extensions']) )
     return "%s (%d bytes)\n" % ( t, len(msg.get('payload', "")) // 2 )
@@ -2008,13 +2789,15 @@ def parser_add_multiinput(p):
 
 
 def parser_add_output(p, required = False):
+    # A path, not an open file: the file is only written (atomically) once
+    # the configuration was read and checked, so a failure never truncates
+    # an existing backup.
     p.add_argument(
         '-o', '--output-file',
         required = required,
         dest = 'output_file',
         metavar = 'FILE',
-        type = argparse.FileType('w'),
-        help = "Output configuration file")
+        help = "Output configuration file (- for stdout)")
 
 
 def parser_add_multioutput(p):
@@ -2095,7 +2878,7 @@ def parser_add_config(p):
         dest = 'bw',
         metavar = 'MODE',
         type = int,
-        help = "Bandwith mode")
+        help = "Bandwidth mode")
 
     parser_config.add_argument(
         '--enable-out1',
@@ -2190,7 +2973,14 @@ def parser_add_verify(p):
         '--verify',
         dest = 'verify',
         action = 'store_true',
-        help = "Read the configuration back after writing and fail if it differs")
+        default = True,
+        help = "Read the configuration back after writing and fail if it differs (default)")
+
+    p.add_argument(
+        '--no-verify',
+        dest = 'verify',
+        action = 'store_false',
+        help = "Don't read the configuration back after writing")
 
 
 #
@@ -2390,6 +3180,35 @@ def build_parser():
     parser_compute.set_defaults(func = command_compute)
 
 
+    parser_preset = subparsers.add_parser(
+        'preset',
+        help = "List, show, apply or save named configurations")
+
+    parser_preset.add_argument(
+        'action',
+        choices = [ 'list', 'show', 'apply', 'save' ],
+        help = "list: all presets; show: plan of a preset; apply: load a preset "
+               "(use -O to write it to the device); save: store the device configuration as user preset")
+
+    parser_preset.add_argument(
+        'name',
+        nargs = '?',
+        help = "Preset name")
+
+    parser_preset.add_argument(
+        '--description',
+        help = "Description stored with a saved preset")
+
+    parser_add_device(parser_preset)
+    parser_add_multiinput(parser_preset)
+    parser_add_multioutput(parser_preset)
+    parser_add_pretend(parser_preset)
+    parser_add_ignore_freq_limits(parser_preset)
+    parser_add_verify(parser_preset)
+    parser_add_json(parser_preset)
+    parser_preset.set_defaults(func = command_preset)
+
+
     parser_gps = subparsers.add_parser(
         'gps',
         aliases = [ 'g' ],
@@ -2427,6 +3246,54 @@ def build_parser():
         help = "Allow --enable-stream and --version on devices where they are untested")
 
     parser_gps.set_defaults(func = command_gps)
+
+
+    parser_monitor = subparsers.add_parser(
+        'monitor',
+        aliases = [ 'M' ],
+        help = "Log lock status over time, optionally as Prometheus metrics")
+
+    parser_add_device(parser_monitor)
+    parser_add_json(parser_monitor)
+
+    parser_monitor.add_argument(
+        '-i', '--interval',
+        type = float,
+        default = 10.0,
+        metavar = 'S',
+        help = "Seconds between samples (default 10)")
+
+    parser_monitor.add_argument(
+        '-n', '--count',
+        type = int,
+        default = 0,
+        metavar = 'N',
+        help = "Stop after N samples; the exit code is then 0 if all devices are locked, 3 otherwise")
+
+    parser_monitor.add_argument(
+        '-c', '--changes-only',
+        action = 'store_true',
+        help = "Only print events (lock lost or regained, loss count, device lost or found)")
+
+    parser_monitor.add_argument(
+        '--prometheus-file',
+        metavar = 'FILE',
+        help = "Write metrics to FILE after every sample (node_exporter textfile collector)")
+
+    parser_monitor.add_argument(
+        '--listen',
+        metavar = 'ADDR:PORT',
+        help = "Serve metrics over HTTP at /metrics, e.g. 127.0.0.1:9478")
+
+    parser_monitor.set_defaults(func = command_monitor)
+
+
+    parser_doctor = subparsers.add_parser(
+        'doctor',
+        help = "Check hidapi, udev rule, permissions and devices")
+
+    parser_add_json(parser_doctor)
+    parser_doctor.set_defaults(func = command_doctor)
 
 
     parser_pll = subparsers.add_parser(
