@@ -1,0 +1,1593 @@
+#!/usr/bin/env python3
+
+#
+# Desktop window for Leo Bodnar GPS Reference Clocks
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+"""
+Desktop window for the Leo Bodnar GPS Reference Clock (LBE-1418 family)
+and the Mini GPS Reference Clock, built on lbgpsdo.py.
+
+It shows the clock's PLL lock next to the GPS receiver's own fix, and
+changes output frequencies, output enables and the drive level. Every
+change is reviewed first, the previous settings are backed up, and the
+clock's settings are read back after writing.
+
+    python3 lbgpsdo_gui.py               # real clocks
+    python3 lbgpsdo_gui.py --simulate    # a simulated clock, no hardware
+
+The functions above the `App` class need no display and no tkinter.
+"""
+
+import argparse
+from fractions import Fraction
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+
+import lbgpsdo
+from lbgpsdo import CONFIG_KEYS, GPSDO, GPSDOConfigurationException, GPSDODevice, GPSDODeviceError, GPSDOTimeout
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    from tkinter import font as tkfont
+except ImportError:          # Debian and Ubuntu ship tkinter as python3-tk.
+    tk = None
+
+
+__version__ = lbgpsdo.__version__
+
+APP_NAME = "lbgpsdo"
+HOMEPAGE = "https://github.com/fantuz/lbgpsdo"
+
+# How often the window reads the clock's status.
+REFRESH_MS = 2000
+
+# How often the receiver is asked for its fix while "every minute" is on,
+# and how long the window listens for its answers.
+RECEIVER_EVERY_S = 60
+RECEIVER_LISTEN_S = 2.0
+
+# How long "Identify" lets an output LED blink.
+IDENTIFY_S = 5
+
+# Peak to peak voltage into 50 Ω, measured on one LBE-1418 at 10 MHz
+# (README, "Modify configuration").
+LEVEL_VPP = { 0: "1.06", 1: "1.56", 2: "1.92", 3: "2.10" }
+
+PLL_KEYS = ( 'fin', 'n3', 'n2_hs', 'n2_ls', 'n1_hs', 'nc1_ls', 'nc2_ls', 'skew', 'bw' )
+PLL_NAMES = \
+{
+    'fin':    "GPS reference",
+    'n3':     "N3",
+    'n2_hs':  "N2_HS",
+    'n2_ls':  "N2_LS",
+    'n1_hs':  "N1_HS",
+    'nc1_ls': "NC1_LS",
+    'nc2_ls': "NC2_LS",
+    'skew':   "skew",
+    'bw':     "bandwidth",
+}
+
+PID_MINI = 0x2211
+
+
+class WriteCheckError(Exception):
+    """
+    A write was refused or did not read back as written. The clock is still
+    connected.
+    """
+
+
+#
+# Frequencies and levels
+#
+
+_UNITS = { "": 1, "hz": 1, "k": 10**3, "khz": 10**3, "m": 10**6, "mhz": 10**6, "g": 10**9, "ghz": 10**9 }
+
+
+def parse_frequency(text, name = "frequency"):
+    """
+    Turn "10 MHz", "10M", "28.8 MHz", "28,8 MHz", "10e6", "25000000" or
+    "1000000/3" into an exact frequency in Hz (Fraction).
+    """
+
+    s = ( text or "" ).strip()
+    for c in ( " ", "\u00a0", "\u202f", "_", "'" ):
+        s = s.replace(c, "")
+    if "," in s and "." not in s:
+        s = s.replace(",", ".")
+    m = re.fullmatch(r"(.+?)([kKmMgG]?[hH][zZ]|[kKmMgG])?", s)
+    if not s or not m:
+        raise GPSDOConfigurationException({ name: "Enter a frequency like 10 MHz, 25000000 or 1000000/3." })
+    value = lbgpsdo._to_fraction(m.group(1), name) * _UNITS[( m.group(2) or "" ).lower()]
+    if value <= 0:
+        raise GPSDOConfigurationException({ name: "The frequency must be above 0 Hz." })
+    return value
+
+
+def format_frequency(value):
+    """
+    Short exact text for a frequency, which `parse_frequency()` reads back
+    to the same value: "10 MHz", "28.8 MHz", "450 Hz", "1000000/3 Hz".
+    """
+
+    if value is None:
+        return "?"
+    value = Fraction(value)
+    if value.denominator != 1:
+        return "%d/%d Hz" % ( value.numerator, value.denominator )
+    hz = value.numerator
+    for unit, scale in ( ( "MHz", 10**6 ), ( "kHz", 10**3 ) ):
+        if hz >= scale:
+            whole, rest = divmod(hz, scale)
+            if not rest:
+                return "%d %s" % ( whole, unit )
+            digits = len(str(scale)) - 1
+            return "%d.%s %s" % ( whole, ( "%0*d" % ( digits, rest ) ).rstrip("0"), unit )
+    return "%d Hz" % hz
+
+
+def level_text(level):
+    """
+    "32 mA (2.10 V peak to peak into 50 Ω)" for drive level register 3.
+    """
+
+    if level is None or level not in GPSDO.LEVEL_DISPLAY:
+        return "?"
+    return "%s (%s V peak to peak into 50 Ω)" % ( GPSDO.LEVEL_DISPLAY[level], LEVEL_VPP[level] )
+
+
+#
+# Planning a change
+#
+
+def plan_config(current, new):
+    """
+    Validate the configuration `new` and compare it with `current`.
+
+    :returns: (new, changes, freq): the complete new configuration, a list
+              of (key, old, new) for every setting that differs, and the
+              new frequency plan.
+    :raises: :class:`GPSDOConfigurationException`: invalid configuration.
+    """
+
+    new = dict(new)
+    g = GPSDO()
+    g.update(**new)
+    freq, errdict, errflag = g.freqplan()
+    if errflag:
+        raise GPSDOConfigurationException({ k: v for k, v in errdict.items() if v is not None })
+    changes = [ ( k, current.get(k), new[k] ) for k in CONFIG_KEYS if current.get(k) != new[k] ]
+    return new, changes, freq
+
+
+def plan_change(current, fout, wanted, single_output = False):
+    """
+    Work out the settings for what the user entered.
+
+    :param current: Configuration read from the clock (keys of CONFIG_KEYS).
+    :param fout: (fout1, fout2) the clock produces now.
+    :param wanted: dict with out1, out2, f1, f2 (Fractions) and level (0..3).
+    :param single_output: The clock has one output (Mini).
+
+    The PLL dividers are only recomputed when a frequency changes, so
+    switching an output on or off or changing the drive level never
+    reprograms the PLL.
+
+    :returns: Same as `plan_config()`.
+    """
+
+    new = { k: current[k] for k in CONFIG_KEYS }
+    new['out1'] = bool(wanted['out1'])
+    new['level'] = int(wanted['level'])
+    f1 = Fraction(wanted['f1'])
+    f2 = None
+    if not single_output:
+        new['out2'] = bool(wanted['out2'])
+        f2 = Fraction(wanted['f2'])
+    old1, old2 = fout
+    if f1 != old1 or ( not single_output and f2 != old2 ):
+        new.update(GPSDO.solve(f1, f2))
+    return plan_config(current, new)
+
+
+def describe_changes(changes, old_freq, new_freq, single_output = False):
+    """
+    Plain language lines for the review dialog.
+    """
+
+    keys = { k for k, _, _ in changes }
+    old = { k: a for k, a, _ in changes }
+    new = { k: b for k, _, b in changes }
+    lines = []
+    outputs = ( 1, ) if single_output else ( 1, 2 )
+    old_freq = old_freq or {}
+    for n in outputs:
+        f_old, f_new = old_freq.get('fout%d' % n), new_freq.get('fout%d' % n)
+        if f_old != f_new:
+            lines.append("Output %d frequency: %s to %s" % ( n, format_frequency(f_old), format_frequency(f_new) ))
+        if 'out%d' % n in keys:
+            lines.append("Output %d: %s" % ( n, "switch on" if new['out%d' % n] else "switch off" ))
+    if 'level' in keys:
+        lines.append("Drive level (both outputs): %s to %s" % ( level_text(old['level']), level_text(new['level']) ))
+    pll = [ k for k in PLL_KEYS if k in keys ]
+    if pll:
+        parts = []
+        for k in pll:
+            a, b = old[k], new[k]
+            if k == 'fin':
+                a, b = format_frequency(a), format_frequency(b)
+            parts.append("%s %s to %s" % ( PLL_NAMES[k], a, b ))
+        lines.append("PLL settings: " + ", ".join(parts))
+    return lines
+
+
+PLL_WARNING = ("This reprograms the PLL. The outputs drop out until it locks "
+               "again, and radios clocked from it lose lock for that time.")
+
+
+def changes_pll(changes):
+    return any(k in PLL_KEYS for k, _, _ in changes)
+
+
+#
+# Receiver and verdict
+#
+
+def receiver_view(result):
+    """
+    Display rows for the receiver panel from `GPSDODevice.poll_gps_state()`.
+
+    The position (latitude, longitude, height) is left out on purpose: the
+    window, its log and screenshots of it never show where the antenna is.
+
+    :returns: { 'answered': bool, 'fix_ok': bool | None, 'rows': [ (label, text) ] }
+    """
+
+    stats = result.get('stats') or {}
+    summary = result.get('summary') or {}
+    messages = result.get('messages') or {}
+    view = { 'answered': bool(stats.get('ubx_reports')), 'fix_ok': None, 'rows': [] }
+    if not view['answered']:
+        view['rows'] = [ ( "Receiver", "no answer: this clock may not pass receiver queries through" ) ]
+        return view
+
+    rows = view['rows']
+    if 'fix' in summary:
+        view['fix_ok'] = bool(summary.get('fix_ok'))
+        fix = summary['fix']
+        text = "no fix" if fix == "no fix" else "%s fix" % fix
+        if summary.get('fix_ok'):
+            text += ", valid"
+        rows.append(( "Fix", text ))
+    sats = summary.get('satellites')
+    if sats:
+        per = ", ".join("%s %d/%d" % ( name, v['used'], v['tracked'] ) for name, v in sorted(sats['per_system'].items()))
+        rows.append(( "Satellites", "%d used of %d tracked (%s)" % ( sats['used'], sats['tracked'], per ) ))
+        if sats['cno_max'] is not None:
+            text = "best %d dB-Hz" % sats['cno_max']
+            if sats['cno_used_mean'] is not None:
+                text = "used ones %.1f dB-Hz on average, %s" % ( sats['cno_used_mean'], text )
+            rows.append(( "Signal", text ))
+    hw = messages.get("MON-HW")
+    if hw:
+        text = "%s, power %s" % ( hw['antenna'], hw['antenna_power'] )
+        if hw['jamming'] not in ( "ok", "unknown" ):
+            text += ", jamming %s" % hw['jamming']
+        rows.append(( "Antenna", text ))
+    if view['fix_ok'] and summary.get('time_acc_ns') is not None:
+        rows.append(( "Time accuracy", "%d ns" % summary['time_acc_ns'] ))
+    pvt = messages.get("NAV-PVT")
+    if pvt and pvt.get('utc_valid'):
+        rows.append(( "UTC", pvt['utc'].replace("T", " ").rstrip("Z") ))
+    ver = summary.get('receiver')
+    if ver:
+        rows.append(( "Receiver", "software %s, hardware %s" % ( ver['sw_version'], ver['hw_version'] ) ))
+    if not rows:
+        rows.append(( "Receiver", "answered, but with no fix or satellite data" ))
+    return view
+
+
+FLAG_NOTE = ("The clock's own GPS flag says unlocked, but its receiver has a fix. Some clocks "
+             "report this wrongly; the receiver and the PLL lock are the better guide. See the README.")
+
+
+def verdict(status, receiver = None):
+    """
+    Overall state for the banner.
+
+    :param status: Status from `read_status()` or None.
+    :param receiver: View from `receiver_view()` or None.
+    :returns: (level, headline, note), level is "good", "warn", "bad" or "unknown".
+    """
+
+    if not status:
+        return ( "unknown", "Waiting for the clock's status", "" )
+    fix = receiver.get('fix_ok') if receiver else None
+    note = FLAG_NOTE if fix and not status['sat_lock'] else ""
+    if not status['pll_lock']:
+        return ( "bad", "PLL unlocked: the outputs are not locked", note )
+    if fix:
+        return ( "good", "Locked: PLL locked and the GPS receiver has a fix", note )
+    if fix is False:
+        return ( "warn", "PLL locked, but the GPS receiver has no fix: the outputs are not steered by GPS", note )
+    if status['sat_lock']:
+        return ( "good", "Locked: the clock reports GPS and PLL lock", note )
+    return ( "warn", "PLL locked, the clock reports no GPS lock. Read the receiver to see its own fix", note )
+
+
+#
+# Backups
+#
+
+def backup_dir():
+    """
+    Folder for automatic backups: $LBGPSDO_BACKUPS, else
+    $XDG_CONFIG_HOME/lbgpsdo/backups, else ~/.config/lbgpsdo/backups.
+    """
+
+    if os.environ.get('LBGPSDO_BACKUPS'):
+        return os.environ['LBGPSDO_BACKUPS']
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "lbgpsdo", "backups")
+
+
+def write_backup(device, config, path = None, reason = None):
+    """
+    Store `config` read from `device` in the format of `lbgpsdo backup`,
+    so `lbgpsdo restore` and this window can load it. Without `path` a new
+    file named after the serial number and time is created in
+    `backup_dir()`.
+
+    :returns: Path of the file.
+    """
+
+    data = { k: config[k] for k in CONFIG_KEYS }
+    meta = \
+    {
+        'serial':   device.serial,
+        'usb_id':   "%04x:%04x" % ( device.vid, device.pid ),
+        'model':    device.model,
+        'firmware': "%d.%d" % ( device.version_major, device.version_minor ),
+    }
+    try:
+        g = GPSDO()
+        g.update(**data)
+        freq = g.freqplan()[0]
+        meta['fout1'] = lbgpsdo._fraction_json(freq['fout1'])
+        meta['fout2'] = lbgpsdo._fraction_json(freq['fout2'])
+    except GPSDOConfigurationException:
+        pass
+    meta['saved'] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    meta['tool'] = "lbgpsdo-gui " + __version__
+    if reason:
+        meta['reason'] = reason
+    data['meta'] = meta
+
+    if path is None:
+        directory = backup_dir()
+        os.makedirs(directory, exist_ok = True)
+        serial = re.sub(r"[^A-Za-z0-9_-]+", "_", device.serial or "") or "clock"
+        stem = os.path.join(directory, "%s-%s" % ( serial, time.strftime("%Y%m%d-%H%M%S") ))
+        path = stem + ".json"
+        n = 2
+        while os.path.exists(path):
+            path = "%s-%d.json" % ( stem, n )
+            n += 1
+    lbgpsdo._write_json_atomic(path, data)
+    return path
+
+
+def load_settings_file(path):
+    """
+    Read a file written by `lbgpsdo backup`, `preset save` or this window,
+    or a frequency preset ({"f1": ..., "f2": ...}).
+
+    :returns: (data, meta): data is either a configuration (CONFIG_KEYS) or
+              a frequency preset, meta the 'meta' entry or {}.
+    """
+
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except ValueError as e:
+        raise GPSDOConfigurationException({ 'file': "%s is not valid JSON: %s" % ( path, e ) })
+    except OSError as e:
+        raise GPSDOConfigurationException({ 'file': "Cannot read %s: %s" % ( path, e ) })
+    if isinstance(data, dict) and 'f1' in data:
+        return data, {}
+    config = lbgpsdo.config_from_json(data)
+    if not config:
+        raise GPSDOConfigurationException({ 'file': "%s holds no clock settings." % path })
+    meta = data.get('meta') if isinstance(data.get('meta'), dict) else {}
+    return config, meta
+
+
+def config_with(current, data):
+    """
+    The configuration that results from applying a file or preset `data`
+    (see `load_settings_file()`) to the `current` configuration.
+    """
+
+    g = GPSDO()
+    g.update(**current)
+    if 'f1' in data:
+        lbgpsdo.apply_preset(g, data)
+    else:
+        g.update(**data)
+    return { k: getattr(g, k) for k in CONFIG_KEYS }
+
+
+#
+# Device access (runs in the worker thread only)
+#
+
+class ClockSession(object):
+    """
+    An open clock. All methods block and are called from the worker thread.
+    """
+
+    def __init__(self, dinfo):
+        self.device = GPSDODevice(dinfo)
+        self.single_output = self.device.pid == PID_MINI
+        d = self.device
+        self.identity = \
+        {
+            'path':     d.path,
+            'serial':   d.serial,
+            'model':    d.model,
+            'product':  d.product,
+            'usb_id':   "%04x:%04x" % ( d.vid, d.pid ),
+            'firmware': "%d.%d" % ( d.version_major, d.version_minor ),
+            'bcd':      "0x%02x%02x" % ( d.version_major, d.version_minor ),
+            'single':   self.single_output,
+        }
+
+
+    def snapshot(self):
+        d = self.device
+        result = { 'status': None, 'status_error': None, 'freq': None, 'errors': {} }
+        try:
+            result['status'] = d.read_status()
+        except GPSDOTimeout as e:
+            result['status_error'] = str(e)
+        config = d.read_config(update = False)
+        result['config'] = config
+        g = GPSDO()
+        try:
+            g.update(**config)
+            freq, errdict, _ = g.freqplan()
+            result['freq'] = freq
+            result['errors'] = { k: v for k, v in errdict.items() if v is not None }
+        except GPSDOConfigurationException as e:
+            result['errors'] = e.args[0]
+        return result
+
+
+    def read_receiver(self, duration = RECEIVER_LISTEN_S):
+        result = self.device.poll_gps_state(duration = duration)
+        return { 'view': receiver_view(result), 'status': result['status'] }
+
+
+    def write(self, expected, new, reason = "automatic backup before a change from the desktop app"):
+        """
+        Back up the current settings, write `new` and read it back.
+
+        `expected` is the configuration the user reviewed. If the clock has
+        other settings by now, nothing is written.
+
+        :returns: Path of the backup file.
+        """
+
+        d = self.device
+        now = d.read_config(update = False)
+        if now != expected:
+            raise WriteCheckError("The clock's settings changed since you reviewed them. "
+                                  "Nothing was written; review the change again.")
+        backup = write_backup(d, now, reason = reason)
+        d.update(**new)
+        d.write()
+        # Give the clock time to apply the settings before reading back.
+        time.sleep(0.1)
+        diff = d.verify()
+        if diff:
+            raise WriteCheckError("Read back differs from what was written: %s. The previous settings are in %s." % \
+                ( ", ".join("%s expected %s, clock has %s" % ( k, a, b ) for k, ( a, b ) in sorted(diff.items())), backup ))
+        return backup
+
+
+    def save_backup(self, path):
+        return write_backup(self.device, self.device.read_config(update = False), path = path,
+                            reason = "saved from the desktop app")
+
+
+    def identify(self, output):
+        self.device.identify(output)
+
+
+    def close(self):
+        self.device.close()
+
+
+class Worker(threading.Thread):
+    """
+    Runs device jobs one after the other, so the window never waits for the
+    clock and two requests never meet on the USB link.
+    """
+
+    def __init__(self, results):
+        super().__init__(name = "lbgpsdo-device", daemon = True)
+        self.jobs = queue.Queue()
+        self.results = results
+
+
+    def submit(self, kind, fn, *args, **kwargs):
+        self.jobs.put(( kind, fn, args, kwargs ))
+
+
+    def stop(self):
+        self.jobs.put(None)
+
+
+    def run(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            kind, fn, args, kwargs = job
+            try:
+                self.results.put(( kind, True, fn(*args, **kwargs) ))
+            except Exception as e:      # reported in the window
+                self.results.put(( kind, False, e ))
+
+
+def scan_devices():
+    return [ dict(d) for d in GPSDODevice.enumerate() ]
+
+
+def device_label(dinfo):
+    return "%s  ·  %s  ·  %s" % ( dinfo.get('serial_number') or "no serial",
+                                  lbgpsdo.MODELS.get(dinfo['product_id'], "unknown model"),
+                                  dinfo['path'].decode(errors = "replace") )
+
+
+def error_text(e):
+    if isinstance(e, GPSDOConfigurationException):
+        return e.errortext().strip()
+    return str(e) or e.__class__.__name__
+
+
+def use_simulation(spec):
+    """
+    Switch lbgpsdo between simulated clocks (spec like "ublox7") and real
+    ones (spec None). Called from the worker thread.
+    """
+
+    if spec:
+        import lbgpsdo_sim
+        lbgpsdo.hid = lbgpsdo_sim.SimulatedHid.from_spec(spec)
+    else:
+        lbgpsdo.hid = None
+
+
+def resource_path(*parts):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
+
+def open_folder(path):
+    os.makedirs(path, exist_ok = True)
+    if sys.platform == "win32":
+        os.startfile(path)                                   # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen([ "open", path ])
+    else:
+        subprocess.Popen([ "xdg-open", path ])
+
+
+#
+# Window
+#
+
+COLOURS = { 'good': "#1b7a34", 'warn': "#a85d00", 'bad': "#b3261e", 'unknown': "#5f6368" }
+
+
+class App(object):
+    """
+    The main window. Device access happens in a `Worker`; results come back
+    through a queue that the Tk loop drains.
+    """
+
+    def __init__(self, root, simulate = None):
+        self.root = root
+        self.simulate = simulate
+        self.results = queue.Queue()
+        self.worker = Worker(self.results)
+        self.worker.start()
+        self.devices = []
+        self.session = None
+        self.snapshot = None
+        self.receiver = None
+        self.receiver_at = None
+        self.pending = set()
+        self.editor_filled = False
+        self.editor_dirty = False
+        self._filling = False
+        self.last_write = None
+        self.closing = False
+        self.reconnect_at = None
+        self._plan_source = None
+        self._plan_base = None
+        # Replaced by the smoke test.
+        self.confirm = self._confirm_dialog
+        self.show_error = lambda title, text: messagebox.showerror(title, text, parent = self.root)
+        self.show_info = lambda title, text: messagebox.showinfo(title, text, parent = self.root)
+
+        self._build()
+        self.root.report_callback_exception = self._callback_error
+        if simulate:
+            self.submit('simulate', use_simulation, simulate)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(50, self._drain)
+        self.root.after(REFRESH_MS, self._tick)
+        self.scan()
+
+
+    # Layout
+
+    def _build(self):
+        r = self.root
+        self._set_title()
+        r.minsize(820, 640)
+        style = ttk.Style(r)
+        if sys.platform.startswith("linux") and "clam" in style.theme_names():
+            style.theme_use("clam")
+        try:
+            self._icon = tk.PhotoImage(file = resource_path("assets", "icon.png"))
+            r.iconphoto(True, self._icon)
+        except (tk.TclError, OSError):
+            pass
+
+        self._build_menu()
+
+        main = ttk.Frame(r, padding = 10)
+        main.grid(row = 0, column = 0, sticky = "nsew")
+        r.columnconfigure(0, weight = 1)
+        r.rowconfigure(0, weight = 1)
+        main.columnconfigure(0, weight = 1)
+
+        bar = ttk.Frame(main)
+        bar.grid(row = 0, column = 0, sticky = "ew")
+        bar.columnconfigure(1, weight = 1)
+        ttk.Label(bar, text = "Clock").grid(row = 0, column = 0, padx = ( 0, 6 ))
+        self.device_var = tk.StringVar()
+        self.device_box = ttk.Combobox(bar, textvariable = self.device_var, state = "readonly")
+        self.device_box.grid(row = 0, column = 1, sticky = "ew")
+        self.device_box.bind("<<ComboboxSelected>>", self._on_device_selected)
+        self.rescan_button = ttk.Button(bar, text = "Rescan", command = self.scan)
+        self.rescan_button.grid(row = 0, column = 2, padx = ( 6, 0 ))
+
+        self._banner_font = tkfont.nametofont("TkDefaultFont").copy()
+        self._banner_font.configure(size = max(11, self._banner_font.cget("size") + 2), weight = "bold")
+        self.banner = tk.Label(main, anchor = "w", justify = "left", padx = 10, pady = 7, fg = "white",
+                               bg = COLOURS['unknown'], font = self._banner_font, text = "Looking for clocks")
+        self.banner.grid(row = 1, column = 0, sticky = "ew", pady = ( 10, 0 ))
+        self.note = ttk.Label(main, text = "", wraplength = 780, justify = "left")
+        self.note.grid(row = 2, column = 0, sticky = "ew", pady = ( 4, 0 ))
+
+        panels = ttk.Frame(main)
+        panels.grid(row = 3, column = 0, sticky = "nsew", pady = ( 8, 0 ))
+        panels.columnconfigure(0, weight = 1, uniform = "panel")
+        panels.columnconfigure(1, weight = 1, uniform = "panel")
+
+        clock = ttk.LabelFrame(panels, text = "Clock status", padding = 8)
+        clock.grid(row = 0, column = 0, sticky = "nsew", padx = ( 0, 5 ))
+        self.clock_rows = {}
+        for i, ( key, label ) in enumerate(( ( 'pll', "PLL" ), ( 'flag', "Clock's GPS flag" ), ( 'loss', "Loss count" ),
+                                             ( 'out1', "Output 1" ), ( 'out2', "Output 2" ), ( 'level', "Drive level" ),
+                                             ( 'serial', "Serial number" ), ( 'firmware', "Firmware" ), ( 'usb', "USB" ) )):
+            ttk.Label(clock, text = label).grid(row = i, column = 0, sticky = "nw", padx = ( 0, 10 ))
+            value = ttk.Label(clock, text = "", wraplength = 260, justify = "left")
+            value.grid(row = i, column = 1, sticky = "nw")
+            self.clock_rows[key] = value
+        clock.columnconfigure(1, weight = 1)
+
+        rx = ttk.LabelFrame(panels, text = "GPS receiver (its own report)", padding = 8)
+        rx.grid(row = 0, column = 1, sticky = "nsew", padx = ( 5, 0 ))
+        rx.columnconfigure(0, weight = 1)
+        self.receiver_frame = ttk.Frame(rx)
+        self.receiver_frame.grid(row = 0, column = 0, sticky = "nsew")
+        self.receiver_frame.columnconfigure(1, weight = 1)
+        rx.rowconfigure(0, weight = 1)
+        controls = ttk.Frame(rx)
+        controls.grid(row = 1, column = 0, sticky = "ew", pady = ( 8, 0 ))
+        self.receiver_button = ttk.Button(controls, text = "Read receiver now", command = self.read_receiver)
+        self.receiver_button.grid(row = 0, column = 0)
+        self.auto_receiver = tk.BooleanVar(value = True)
+        ttk.Checkbutton(controls, text = "every minute", variable = self.auto_receiver).grid(row = 0, column = 1, padx = 8)
+        self.receiver_age = ttk.Label(controls, text = "")
+        self.receiver_age.grid(row = 0, column = 2, sticky = "e")
+        controls.columnconfigure(2, weight = 1)
+        self._show_receiver_rows([ ( "Receiver", "not read yet" ) ])
+
+        editor = ttk.LabelFrame(main, text = "Change settings", padding = 8)
+        editor.grid(row = 4, column = 0, sticky = "ew", pady = ( 8, 0 ))
+        editor.columnconfigure(3, weight = 1)
+        ttk.Label(editor, text = "On").grid(row = 0, column = 1)
+        ttk.Label(editor, text = "Frequency").grid(row = 0, column = 2, sticky = "w")
+        self.out_vars = {}
+        self.freq_vars = {}
+        self.out_checks = {}
+        self.freq_entries = {}
+        self.out_labels = {}
+        for n in ( 1, 2 ):
+            self.out_labels[n] = ttk.Label(editor, text = "Output %d" % n)
+            self.out_labels[n].grid(row = n, column = 0, sticky = "w", padx = ( 0, 10 ))
+            self.out_vars[n] = tk.BooleanVar()
+            self.out_checks[n] = ttk.Checkbutton(editor, variable = self.out_vars[n])
+            self.out_checks[n].grid(row = n, column = 1, padx = 6)
+            self.freq_vars[n] = tk.StringVar()
+            self.freq_entries[n] = ttk.Entry(editor, textvariable = self.freq_vars[n], width = 18)
+            self.freq_entries[n].grid(row = n, column = 2, sticky = "w", pady = 2)
+        ttk.Label(editor, text = "for example 10 MHz, 28.8 MHz, 25000000 or 1000000/3",
+                  foreground = "#666").grid(row = 1, column = 3, sticky = "w", padx = 10)
+        ttk.Label(editor, text = "Drive level").grid(row = 3, column = 0, sticky = "w", pady = ( 6, 0 ))
+        self.level_choices = [ level_text(v) for v in sorted(GPSDO.LEVEL_DISPLAY) ]
+        self.level_var = tk.StringVar()
+        self.level_box = ttk.Combobox(editor, textvariable = self.level_var, values = self.level_choices,
+                                      state = "readonly", width = 36)
+        self.level_box.grid(row = 3, column = 2, columnspan = 2, sticky = "w", pady = ( 6, 0 ))
+        ttk.Label(editor, text = "applies to both outputs; terminate cables with 50 Ω",
+                  foreground = "#666").grid(row = 4, column = 2, columnspan = 2, sticky = "w")
+        ttk.Label(editor, text = "Preset").grid(row = 5, column = 0, sticky = "w", pady = ( 6, 0 ))
+        self.preset_var = tk.StringVar()
+        self.preset_box = ttk.Combobox(editor, textvariable = self.preset_var, state = "readonly", width = 60)
+        self.preset_box.grid(row = 5, column = 2, columnspan = 2, sticky = "w", pady = ( 6, 0 ))
+        self.preset_box.bind("<<ComboboxSelected>>", self._on_preset)
+        self._load_presets()
+
+        buttons = ttk.Frame(editor)
+        buttons.grid(row = 6, column = 0, columnspan = 4, sticky = "e", pady = ( 10, 0 ))
+        self.revert_button = ttk.Button(buttons, text = "Undo edits", command = self.revert)
+        self.revert_button.grid(row = 0, column = 0, padx = ( 0, 6 ))
+        self.write_button = ttk.Button(buttons, text = "Review and write…", command = self.review)
+        self.write_button.grid(row = 0, column = 1)
+
+        for var in list(self.out_vars.values()) + list(self.freq_vars.values()) + [ self.level_var ]:
+            var.trace_add("write", self._on_edit)
+
+        logbox = ttk.LabelFrame(main, text = "Log", padding = 4)
+        logbox.grid(row = 5, column = 0, sticky = "nsew", pady = ( 8, 0 ))
+        main.rowconfigure(5, weight = 1)
+        logbox.columnconfigure(0, weight = 1)
+        logbox.rowconfigure(0, weight = 1)
+        self.log_text = tk.Text(logbox, height = 6, wrap = "word", state = "disabled", relief = "flat",
+                                font = "TkFixedFont")
+        self.log_text.grid(row = 0, column = 0, sticky = "nsew")
+        scroll = ttk.Scrollbar(logbox, orient = "vertical", command = self.log_text.yview)
+        scroll.grid(row = 0, column = 1, sticky = "ns")
+        self.log_text.configure(yscrollcommand = scroll.set)
+        self._set_editor_state(False)
+
+
+    def _build_menu(self):
+        r = self.root
+        menubar = tk.Menu(r)
+        filemenu = tk.Menu(menubar, tearoff = False)
+        filemenu.add_command(label = "Back up settings to a file…", command = self.backup_to_file)
+        filemenu.add_command(label = "Restore settings from a file…", command = self.restore_from_file)
+        filemenu.add_command(label = "Open the backups folder", command = lambda: self._open_folder(backup_dir()))
+        filemenu.add_separator()
+        filemenu.add_command(label = "Quit", command = self.close)
+        menubar.add_cascade(label = "File", menu = filemenu)
+
+        clockmenu = tk.Menu(menubar, tearoff = False)
+        clockmenu.add_command(label = "Rescan", command = self.scan)
+        clockmenu.add_command(label = "Blink the LED of output 1", command = lambda: self.identify(GPSDO.OUTPUT1))
+        clockmenu.add_command(label = "Blink the LED of output 2", command = lambda: self.identify(GPSDO.OUTPUT2))
+        clockmenu.add_command(label = "Check the setup (doctor)", command = self.doctor)
+        clockmenu.add_separator()
+        self.simulate_var = tk.BooleanVar(value = bool(self.simulate))
+        clockmenu.add_checkbutton(label = "Simulated clock (no hardware)", variable = self.simulate_var,
+                                  command = self._toggle_simulation)
+        menubar.add_cascade(label = "Clock", menu = clockmenu)
+
+        helpmenu = tk.Menu(menubar, tearoff = False)
+        helpmenu.add_command(label = "Documentation", command = lambda: webbrowser.open(HOMEPAGE + "#desktop-app"))
+        helpmenu.add_command(label = "About", command = self.about)
+        menubar.add_cascade(label = "Help", menu = helpmenu)
+        r.configure(menu = menubar)
+
+
+    def _set_title(self):
+        title = "lbgpsdo %s: Leo Bodnar GPS clock" % __version__
+        if self.simulate:
+            title += " (simulated)"
+        self.root.title(title)
+
+
+    # Small helpers
+
+    def log(self, text):
+        line = "%s  %s\n" % ( time.strftime("%H:%M:%S"), text )
+        self.log_text.configure(state = "normal")
+        self.log_text.insert("end", line)
+        self.log_text.see("end")
+        self.log_text.configure(state = "disabled")
+
+
+    def submit(self, kind, fn, *args, **kwargs):
+        self.pending.add(kind)
+        self.worker.submit(kind, fn, *args, **kwargs)
+
+
+    def busy(self):
+        return bool(self.pending & { 'plan', 'write', 'open', 'scan', 'doctor', 'simulate', 'backup' })
+
+
+    def _set_banner(self, level, text, note = ""):
+        self.banner.configure(text = text, bg = COLOURS[level])
+        self.note.configure(text = note)
+
+
+    def _set_editor_state(self, enabled):
+        state = "normal" if enabled else "disabled"
+        for n in ( 1, 2 ):
+            self.out_checks[n].configure(state = state)
+            self.freq_entries[n].configure(state = state)
+        self.level_box.configure(state = "readonly" if enabled else "disabled")
+        self.preset_box.configure(state = "readonly" if enabled else "disabled")
+        self.write_button.configure(state = state)
+        self.revert_button.configure(state = state)
+
+
+    def _show_receiver_rows(self, rows):
+        for child in self.receiver_frame.winfo_children():
+            child.destroy()
+        for i, ( label, text ) in enumerate(rows):
+            ttk.Label(self.receiver_frame, text = label).grid(row = i, column = 0, sticky = "nw", padx = ( 0, 10 ))
+            ttk.Label(self.receiver_frame, text = text, wraplength = 260, justify = "left").grid(row = i, column = 1, sticky = "nw")
+
+
+    def _open_folder(self, path):
+        try:
+            open_folder(path)
+        except OSError as e:
+            self.show_error("Cannot open the folder", "%s\n\n%s" % ( path, e ))
+
+
+    def _load_presets(self):
+        self.presets = {}
+        try:
+            presets = lbgpsdo.list_presets()
+        except Exception as e:                   # broken preset folder
+            self.log("Cannot read presets: %s" % e)
+            presets = {}
+        labels = []
+        for name, p in sorted(presets.items()):
+            if 'error' in p:
+                continue
+            label = "%s: %s" % ( name, p.get('description') or ( "saved settings" if 'f1' not in p else name ) )
+            self.presets[label] = p
+            labels.append(label)
+        self.preset_box.configure(values = labels)
+
+
+    # Device selection
+
+    def scan(self):
+        if 'scan' in self.pending:
+            return
+        self.submit('scan', scan_devices)
+
+
+    def _on_scan(self, ok, value):
+        if not ok:
+            self.devices = []
+            self.device_box.configure(values = [])
+            self.device_var.set("")
+            self._set_banner('bad', "Cannot look for clocks", error_text(value))
+            self.log("Cannot look for clocks: %s" % error_text(value))
+            return
+        self.devices = value
+        labels = [ device_label(d) for d in value ]
+        self.device_box.configure(values = labels)
+        if not value:
+            self.device_var.set("")
+            self._close_session()
+            self._set_banner('unknown', "No clock found",
+                             "Check the USB cable. On Linux, install the udev rule and run Clock > Check the setup. "
+                             "Clock > Simulated clock tries the window without hardware.")
+            self._clear_status()
+            return
+        current = self.session.identity['path'] if self.session else None
+        paths = [ d['path'].decode(errors = "replace") for d in value ]
+        if current in paths:
+            self.device_box.current(paths.index(current))
+            return
+        self.device_box.current(0)
+        self.open_device(value[0])
+
+
+    def _on_device_selected(self, _event = None):
+        i = self.device_box.current()
+        if 0 <= i < len(self.devices):
+            path = self.devices[i]['path'].decode(errors = "replace")
+            if not self.session or self.session.identity['path'] != path:
+                self.open_device(self.devices[i])
+
+
+    def open_device(self, dinfo):
+        old, self.session = self.session, None
+        self.snapshot = None
+        self.receiver = None
+        self.receiver_at = None
+        self.editor_filled = False
+        self.editor_dirty = False
+        self._set_editor_state(False)
+        self._set_banner('unknown', "Opening %s" % ( dinfo.get('serial_number') or "the clock" ))
+
+        def job():
+            if old is not None:
+                old.close()
+            return ClockSession(dinfo)
+
+        self.submit('open', job)
+
+
+    def _on_open(self, ok, value):
+        if not ok:
+            self._set_banner('bad', "Cannot open the clock", error_text(value))
+            self.log(error_text(value))
+            return
+        self.session = value
+        ident = value.identity
+        self.log("Opened %s (%s, %s)" % ( ident['serial'], ident['model'], ident['path'] ))
+        single = ident['single']
+        for widget in ( self.out_labels[2], self.out_checks[2], self.freq_entries[2] ):
+            if single:
+                widget.grid_remove()
+            else:
+                widget.grid()
+        self.refresh()
+        if self.auto_receiver.get():
+            self.read_receiver()
+
+
+    def _close_session(self):
+        old, self.session = self.session, None
+        self.snapshot = None
+        self._set_editor_state(False)
+        if old is not None:
+            self.worker.submit('closed', old.close)
+
+
+    def _toggle_simulation(self):
+        self.simulate = "normal" if self.simulate_var.get() else None
+        self._set_title()
+        self._close_session()
+        self._clear_status()
+        self.submit('simulate', use_simulation, self.simulate)
+        self.log("Using %s" % ( "a simulated clock" if self.simulate else "real clocks" ))
+        self.scan()
+
+
+    # Status
+
+    def refresh(self):
+        if self.session and 'snapshot' not in self.pending:
+            self.submit('snapshot', self.session.snapshot)
+
+
+    def _tick(self):
+        if self.closing:
+            return
+        if self.session and not self.busy():
+            self.refresh()
+            if self.auto_receiver.get() and 'receiver' not in self.pending and \
+               ( self.receiver_at is None or time.monotonic() - self.receiver_at > RECEIVER_EVERY_S ):
+                self.read_receiver()
+        elif not self.session and self.reconnect_at and time.monotonic() > self.reconnect_at:
+            self.reconnect_at = None
+            self.scan()
+        if self.receiver_at is not None:
+            self.receiver_age.configure(text = "read %d s ago" % ( time.monotonic() - self.receiver_at ))
+        self.root.after(REFRESH_MS, self._tick)
+
+
+    def _lost(self, error):
+        self.log("Lost the clock: %s" % error_text(error))
+        self._close_session()
+        self._clear_status()
+        self._set_banner('bad', "Clock disconnected", error_text(error) + "\nLooking for it again every few seconds.")
+        self.reconnect_at = time.monotonic() + 3
+
+
+    def _clear_status(self):
+        for label in self.clock_rows.values():
+            label.configure(text = "", foreground = "")
+        self._show_receiver_rows([ ( "Receiver", "not read yet" ) ])
+        self.receiver_age.configure(text = "")
+
+
+    def _on_snapshot(self, ok, value):
+        if not ok:
+            if isinstance(value, GPSDODeviceError):
+                self._lost(value)
+            else:
+                self.log("Reading the clock failed: %s" % error_text(value))
+            return
+        if not self.session:
+            return
+        self.snapshot = value
+        st = value['status']
+        rows = self.clock_rows
+        if st:
+            rows['pll'].configure(text = "● locked" if st['pll_lock'] else "● unlocked",
+                                  foreground = COLOURS['good'] if st['pll_lock'] else COLOURS['bad'])
+            rows['flag'].configure(text = "locked" if st['sat_lock'] else "unlocked",
+                                   foreground = "" if st['sat_lock'] else COLOURS['warn'])
+            rows['loss'].configure(text = str(st['loss_count']))
+        else:
+            rows['pll'].configure(text = "no status report", foreground = COLOURS['warn'])
+            rows['flag'].configure(text = "", foreground = "")
+            rows['loss'].configure(text = "")
+            if value['status_error']:
+                self.log(value['status_error'])
+        config, freq = value['config'], value['freq'] or {}
+        for n in ( 1, 2 ):
+            on = config['out%d' % n]
+            rows['out%d' % n].configure(text = "%s, %s" % ( format_frequency(freq.get('fout%d' % n)), "on" if on else "off" ),
+                                        foreground = "" if on else "#666")
+        if self.session.identity['single']:
+            rows['out2'].configure(text = "(single output clock)")
+        rows['level'].configure(text = level_text(config['level']))
+        ident = self.session.identity
+        rows['serial'].configure(text = ident['serial'] or "none reported")
+        rows['firmware'].configure(text = "%s (USB bcdDevice %s)" % ( ident['firmware'], ident['bcd'] ))
+        rows['usb'].configure(text = "%s, %s" % ( ident['usb_id'], ident['path'] ))
+        if value['errors']:
+            self.log("The clock's settings fail a check: %s" % "; ".join("%s: %s" % kv for kv in value['errors'].items()))
+        self._update_banner()
+        if not self.editor_filled or not self.editor_dirty:
+            self._fill_editor()
+        if not self.busy():
+            self._set_editor_state(True)
+
+
+    def _update_banner(self):
+        if not self.snapshot:
+            return
+        level, text, note = verdict(self.snapshot['status'], self.receiver)
+        self._set_banner(level, text, note)
+
+
+    # Receiver
+
+    def read_receiver(self):
+        if not self.session or 'receiver' in self.pending:
+            return
+        self.receiver_button.configure(state = "disabled")
+        self.submit('receiver', self.session.read_receiver)
+
+
+    def _on_receiver(self, ok, value):
+        self.receiver_button.configure(state = "normal")
+        self.receiver_at = time.monotonic()
+        if not ok:
+            if isinstance(value, GPSDODeviceError):
+                self._lost(value)
+            else:
+                self.log("Reading the receiver failed: %s" % error_text(value))
+            return
+        self.receiver = value['view']
+        self._show_receiver_rows(self.receiver['rows'])
+        self.receiver_age.configure(text = "read just now")
+        self._update_banner()
+
+
+    # Editing
+
+    def _on_edit(self, *_):
+        if not self._filling:
+            self.editor_dirty = True
+
+
+    def _fill_editor(self):
+        if not self.snapshot:
+            return
+        config, freq = self.snapshot['config'], self.snapshot['freq'] or {}
+        self._filling = True
+        try:
+            for n in ( 1, 2 ):
+                self.out_vars[n].set(bool(config['out%d' % n]))
+                f = freq.get('fout%d' % n)
+                self.freq_vars[n].set(format_frequency(f) if f is not None else "")
+            if config['level'] in GPSDO.LEVEL_DISPLAY:
+                self.level_var.set(self.level_choices[config['level']])
+        finally:
+            self._filling = False
+        self.editor_filled = True
+        self.editor_dirty = False
+
+
+    def revert(self):
+        self._fill_editor()
+
+
+    def _on_preset(self, _event = None):
+        p = self.presets.get(self.preset_var.get())
+        if not p:
+            return
+        if 'f1' not in p:
+            # Saved settings: write them as they are, through the review.
+            self.preset_var.set("")
+            self._review_data(p, "preset")
+            return
+        self.freq_vars[1].set(format_frequency(lbgpsdo._to_fraction(p['f1'])))
+        self.freq_vars[2].set(format_frequency(lbgpsdo._to_fraction(p.get('f2') or p['f1'])))
+        self.out_vars[1].set(True)
+        if p.get('f2') is not None:
+            self.out_vars[2].set(True)
+        if p.get('level') in GPSDO.LEVEL_DISPLAY:
+            self.level_var.set(self.level_choices[p['level']])
+        self.preset_var.set("")
+        self.log("Filled in the preset; review and write it to use it.")
+
+
+    def wanted(self):
+        """
+        What the editor holds, as input for `plan_change()`.
+        """
+
+        single = self.session.identity['single']
+        if self.level_var.get() not in self.level_choices:
+            raise GPSDOConfigurationException({ 'level': "Choose a drive level." })
+        wanted = \
+        {
+            'out1':  self.out_vars[1].get(),
+            'out2':  self.out_vars[2].get(),
+            'f1':    parse_frequency(self.freq_vars[1].get(), "output 1"),
+            'f2':    None if single else parse_frequency(self.freq_vars[2].get(), "output 2"),
+            'level': self.level_choices.index(self.level_var.get()),
+        }
+        return wanted
+
+
+    def review(self):
+        if not self.session or not self.snapshot or self.busy():
+            return
+        try:
+            wanted = self.wanted()
+        except GPSDOConfigurationException as e:
+            self.show_error("Check the settings", error_text(e))
+            return
+        snap = self.snapshot
+        fout = ( ( snap['freq'] or {} ).get('fout1'), ( snap['freq'] or {} ).get('fout2') )
+        self.write_button.configure(text = "Computing…")
+        self._set_editor_state(False)
+        self._plan_source = None
+        self._plan_base = snap['config']
+        self.submit('plan', plan_change, snap['config'], fout, wanted, self.session.identity['single'])
+
+
+    def _review_data(self, data, source):
+        if not self.session or not self.snapshot or self.busy():
+            return
+        current = self.snapshot['config']
+        self._set_editor_state(False)
+        self._plan_source = source
+        self._plan_base = current
+        self.submit('plan', lambda: plan_config(current, config_with(current, data)))
+
+
+    def _on_plan(self, ok, value):
+        self.write_button.configure(text = "Review and write…")
+        source, base = self._plan_source, self._plan_base
+        self._plan_source = self._plan_base = None
+        if not ok:
+            self._set_editor_state(True)
+            self.show_error("These settings do not work", error_text(value))
+            return
+        new, changes, freq = value
+        if not changes:
+            self._set_editor_state(True)
+            self.show_info("Nothing to write", "The clock already has these settings.")
+            return
+        single = self.session.identity['single']
+        lines = describe_changes(changes, ( self.snapshot['freq'] or {} ), freq, single)
+        warning = PLL_WARNING if changes_pll(changes) else ""
+        if source:
+            lines.insert(0, "From the %s:" % source)
+        if not self.confirm(lines, warning):
+            self._set_editor_state(True)
+            self.log("Change cancelled.")
+            return
+        self.log("Writing: " + "; ".join(lines))
+        self.submit('write', self.session.write, base, new)
+
+
+    def _confirm_dialog(self, lines, warning):
+        text = "\n".join("• " + line for line in lines)
+        if warning:
+            text += "\n\n" + warning
+        text += "\n\nThe current settings are saved to the backups folder first, and the clock is read back afterwards."
+        return messagebox.askokcancel("Write to the clock?", text, icon = messagebox.WARNING,
+                                      default = messagebox.CANCEL, parent = self.root)
+
+
+    def _on_write(self, ok, value):
+        self.last_write = ( ok, value )
+        if not ok:
+            self.log("Writing failed: %s" % error_text(value))
+            self.show_error("Writing failed", error_text(value))
+            if isinstance(value, GPSDODeviceError):
+                self._lost(value)
+            else:
+                self._set_editor_state(True)
+            return
+        self.log("Written and read back. Previous settings saved in %s" % value)
+        self.editor_dirty = False
+        self.editor_filled = False
+        self.refresh()
+
+
+    # Files
+
+    def backup_to_file(self):
+        if not self.session or self.busy():
+            return
+        name = "%s-%s.json" % ( re.sub(r"[^A-Za-z0-9_-]+", "_", self.session.identity['serial'] or "") or "clock",
+                                time.strftime("%Y%m%d-%H%M%S") )
+        path = filedialog.asksaveasfilename(parent = self.root, title = "Back up settings", initialfile = name,
+                                            defaultextension = ".json", filetypes = [ ( "Settings", "*.json" ) ])
+        if path:
+            self.submit('backup', self.session.save_backup, path)
+
+
+    def _on_backup(self, ok, value):
+        if ok:
+            self.log("Saved the settings to %s" % value)
+        else:
+            self.show_error("Backup failed", error_text(value))
+
+
+    def restore_from_file(self):
+        if not self.session or self.busy():
+            return
+        directory = backup_dir()
+        path = filedialog.askopenfilename(parent = self.root, title = "Restore settings",
+                                          initialdir = directory if os.path.isdir(directory) else None,
+                                          filetypes = [ ( "Settings", "*.json" ), ( "All files", "*" ) ])
+        if path:
+            self.restore_file(path)
+
+
+    def restore_file(self, path):
+        try:
+            data, meta = load_settings_file(path)
+        except GPSDOConfigurationException as e:
+            self.show_error("Cannot use this file", error_text(e))
+            return
+        source = "file %s" % os.path.basename(path)
+        if meta.get('serial') not in ( None, self.session.identity['serial'] ):
+            source += ", saved from clock %s" % meta['serial']
+        self._review_data(data, source)
+
+
+    # Other actions
+
+    def identify(self, output):
+        if not self.session:
+            return
+        self.submit('identify', self.session.identify, output)
+        session = self.session
+        self.root.after(IDENTIFY_S * 1000, lambda: self.worker.submit('identify_off', session.identify, 0))
+        self.log("Blinking the LED of output %d for %d s (the output must be on)." % ( 1 if output == GPSDO.OUTPUT1 else 2, IDENTIFY_S ))
+
+
+    def _on_identify(self, ok, value):
+        if not ok:
+            self.log("Identify failed: %s" % error_text(value))
+
+
+    def doctor(self):
+        if self.busy():
+            return
+        old, self.session = self.session, None
+        self._set_editor_state(False)
+
+        def job():
+            if old is not None:
+                old.close()
+            return lbgpsdo.doctor()
+
+        self.submit('doctor', job)
+
+
+    def _on_doctor(self, ok, value):
+        if not ok:
+            self.log("Doctor failed: %s" % error_text(value))
+        else:
+            for c in value:
+                self.log("[%s] %s: %s" % ( c['status'].upper(), c['check'], c['detail'] ))
+        self.scan()
+
+
+    def about(self):
+        messagebox.showinfo("About lbgpsdo",
+            "lbgpsdo %s\n\nConfiguration utility for Leo Bodnar GPS Reference Clocks.\n"
+            "Not made or endorsed by Leo Bodnar Electronics.\n\n"
+            "Licence: GNU GPL version 3 or later\n%s" % ( __version__, HOMEPAGE ), parent = self.root)
+
+
+    # Plumbing
+
+    def _callback_error(self, exc, value, tb):
+        # Tk prints these to stderr, which a windowed program does not have.
+        self.log("Internal error:\n" + "".join(traceback.format_exception(exc, value, tb)))
+
+
+    def _drain(self):
+        try:
+            while True:
+                kind, ok, value = self.results.get_nowait()
+                self.pending.discard(kind)
+                handler = getattr(self, "_on_" + kind, None)
+                if handler is not None:
+                    try:
+                        handler(ok, value)
+                    except Exception:            # keep the window alive, but say so
+                        self.log("Internal error:\n" + traceback.format_exc())
+                elif not ok and kind not in ( 'closed', 'identify_off' ):
+                    self.log("%s failed: %s" % ( kind, error_text(value) ))
+        except queue.Empty:
+            pass
+        if not self.closing:
+            self.root.after(50, self._drain)
+
+
+    def close(self):
+        self.closing = True
+        if self.session is not None:
+            self.worker.submit('closed', self.session.close)
+        self.worker.stop()
+        self.worker.join(timeout = 3)
+        self.root.destroy()
+
+
+#
+# Smoke test: drives the window against a simulated clock, as a user would
+#
+
+class SmokeTest(object):
+    """
+    Runs through status, receiver, a frequency and level change, a change
+    that must not touch the PLL and a restore, against the simulated
+    "ublox7" clock. Used by CI on every packaged build.
+    """
+
+    TIMEOUT_S = 90
+
+    def __init__(self, app):
+        self.app = app
+        self.failed = None
+        self.done = False
+        self.confirmations = []
+        app.confirm = self._confirm
+        app.show_error = self._error
+        app.show_info = lambda title, text: app.log("%s: %s" % ( title, text ))
+        self.deadline = time.monotonic() + self.TIMEOUT_S
+        self.steps = iter(self._steps())
+        self.waiting = None
+        app.root.after(200, self._run)
+
+
+    def _confirm(self, lines, warning):
+        self.confirmations.append(( lines, warning ))
+        return True
+
+
+    def _error(self, title, text):
+        self.fail("%s: %s" % ( title, text ))
+
+
+    def fail(self, text):
+        if self.failed is None:
+            self.failed = text
+
+
+    def check(self, condition, text):
+        if not condition:
+            raise AssertionError(text)
+
+
+    def clock(self):
+        return lbgpsdo.hid.clocks[0]
+
+
+    def _steps(self):
+        app = self.app
+        yield lambda: app.snapshot is not None and app.snapshot['status'] and app.snapshot['status']['pll_lock'] \
+            and app.editor_filled
+        self.check(app.freq_vars[1].get() == "10 MHz" and app.freq_vars[2].get() == "25 MHz",
+                   "editor shows %r / %r" % ( app.freq_vars[1].get(), app.freq_vars[2].get() ))
+
+        app.receiver_button.invoke()
+        yield lambda: app.receiver is not None and 'receiver' not in app.pending
+        self.check(app.receiver['fix_ok'] is True, "receiver fix not shown: %r" % app.receiver)
+        level, _, note = verdict(app.snapshot['status'], app.receiver)
+        self.check(level == "good" and note == FLAG_NOTE, "verdict %s, note %r" % ( level, note ))
+        self.check(app.banner.cget("text").startswith("Locked"), "banner: %r" % app.banner.cget("text"))
+
+        app.freq_vars[2].set("27 MHz")
+        app.level_var.set(app.level_choices[3])
+        app.write_button.invoke()
+        yield lambda: app.last_write is not None
+        ok, backup = app.last_write
+        self.check(ok, "write failed: %r" % ( backup, ))
+        self.check(os.path.isfile(backup), "no backup file %r" % backup)
+        self.check(self.confirmations and self.confirmations[-1][1] == PLL_WARNING, "PLL warning missing")
+        cfg = lbgpsdo.GPSDO()
+        state = lbgpsdo.GPSDODevice(self.clock().dinfo())
+        try:
+            cfg.update(**state.read_config(update = False))
+        finally:
+            state.close()
+        freq = cfg.freqplan()[0]
+        self.check(freq['fout2'] == 27000000 and freq['fout1'] == 10000000 and cfg.level == 3,
+                   "clock has %s / %s at level %s" % ( freq['fout1'], freq['fout2'], cfg.level ))
+
+        yield lambda: app.snapshot and not app.editor_dirty and app.freq_vars[2].get() == "27 MHz"
+        app.last_write = None
+        sent = len(self.clock().commands)
+        app.out_vars[2].set(False)
+        app.write_button.invoke()
+        yield lambda: app.last_write is not None
+        self.check(app.last_write[0], "switching output 2 off failed: %r" % ( app.last_write[1], ))
+        new = self.clock().commands[sent:]
+        self.check(not any(c[1] == 4 for c in new), "switching an output reprogrammed the PLL")
+        self.check(self.clock().state[0] == 1, "output 2 still on")
+        self.check(self.confirmations[-1][1] == "", "PLL warning shown for an output switch")
+
+        yield lambda: 'snapshot' not in app.pending and app.snapshot and not app.snapshot['config']['out2']
+        app.last_write = None
+        app.restore_file(backup)
+        yield lambda: app.last_write is not None
+        self.check(app.last_write[0], "restore failed: %r" % ( app.last_write[1], ))
+        state = self.clock().state
+        self.check(state[0] == 3 and state[1] == 0, "restore did not bring back outputs and level")
+        yield lambda: app.snapshot and app.freq_vars[2].get() == "25 MHz" and not app.editor_dirty
+
+
+    def _run(self):
+        try:
+            if self.failed is None:
+                if self.waiting is None or self.waiting():
+                    self.waiting = next(self.steps)
+                if time.monotonic() > self.deadline:
+                    self.fail("timed out")
+        except StopIteration:
+            self.done = True
+        except Exception:
+            self.fail(traceback.format_exc())
+        if self.failed is not None or self.done:
+            self.app.close()
+            return
+        self.app.root.after(100, self._run)
+
+
+#
+# Entry point
+#
+
+def check_hidapi():
+    """
+    Load the real hidapi bindings and enumerate devices once. Used by the
+    smoke test of packaged builds to prove hidapi is bundled.
+    """
+
+    saved = lbgpsdo.hid
+    lbgpsdo.hid = None
+    try:
+        h = lbgpsdo._hid()
+        found = list(GPSDODevice.enumerate())
+        backend = h.module.__name__ if isinstance(h, lbgpsdo._CythonHidapi) else getattr(h, "__name__", type(h).__name__)
+        return backend, len(found)
+    finally:
+        lbgpsdo.hid = saved
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog = "lbgpsdo-gui",
+        description = "Desktop window for Leo Bodnar GPS Reference Clocks (LBE-1418 family and Mini).")
+    parser.add_argument('--version', action = 'version', version = "%(prog)s " + __version__)
+    parser.add_argument('--simulate', nargs = '?', const = "normal", metavar = "KIND",
+                        help = "Use a simulated clock instead of hardware: normal (default), ublox7, nofix or mini")
+    parser.add_argument('--smoke-test', action = 'store_true',
+                        help = "Run a scripted check against a simulated clock and exit (for CI)")
+    parser.add_argument('--require-hidapi', action = 'store_true',
+                        help = "With --smoke-test: fail unless the real hidapi bindings load")
+    parser.add_argument('--smoke-report', metavar = "FILE",
+                        help = "With --smoke-test: also write the result to FILE (a windowed program has no console)")
+    return parser
+
+
+def _say(stream, text, report = None):
+    # A windowed program on Windows has no stdout or stderr at all.
+    if stream is not None:
+        stream.write(text + "\n")
+        stream.flush()
+    if report:
+        with open(report, "a", encoding = "utf-8") as f:
+            f.write(text + "\n")
+
+
+def main(argv = None):
+    args = build_parser().parse_args(argv)
+
+    report = args.smoke_report
+    if tk is None:
+        _say(sys.stderr, "The desktop window needs tkinter. On Debian and Ubuntu: sudo apt install python3-tk", report)
+        return 1
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+    smoke = None
+    if args.smoke_test:
+        if args.require_hidapi:
+            try:
+                backend, count = check_hidapi()
+            except Exception as e:
+                _say(sys.stderr, "smoke test: hidapi does not load: %s" % e, report)
+                return 1
+            _say(sys.stdout, "smoke test: hidapi loads (%s), %d clock(s) attached" % ( backend, count ), report)
+        args.simulate = "ublox7"
+        import tempfile
+        os.environ['LBGPSDO_BACKUPS'] = tempfile.mkdtemp(prefix = "lbgpsdo-smoke-")
+
+    root = tk.Tk()
+    app = App(root, simulate = args.simulate)
+    if args.smoke_test:
+        smoke = SmokeTest(app)
+    root.mainloop()
+
+    if smoke is not None:
+        if smoke.failed or not smoke.done:
+            _say(sys.stderr, "smoke test FAILED: %s" % ( smoke.failed or "window closed early" ), report)
+            return 1
+        _say(sys.stdout, "smoke test passed: status, receiver, frequency and level change, "
+                         "output switch without PLL change, restore", report)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

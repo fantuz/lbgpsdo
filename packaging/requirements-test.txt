@@ -1,0 +1,4 @@
+# Packages for the test job in .github/workflows/ci.yml (no hidapi: the
+# tests run against simulated clocks). Dependabot keeps these pins current.
+pytest==9.2.0
+build==1.6.1

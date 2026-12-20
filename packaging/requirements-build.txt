@@ -1,0 +1,5 @@
+# Packages for packaging/build.py and the tests on the build machines.
+# Dependabot keeps these pins current.
+hidapi==0.16.0
+pyinstaller==6.22.3
+pytest==9.2.0

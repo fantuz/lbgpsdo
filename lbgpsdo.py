@@ -28,7 +28,7 @@ import sys
 import time
 
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
@@ -39,6 +39,13 @@ hid = None
 def _hid():
     global hid
     if hid is None:
+        import os
+        if os.environ.get("LBGPSDO_SIMULATE"):
+            # Simulated clocks for trying and testing without hardware,
+            # see lbgpsdo_sim.py.
+            import lbgpsdo_sim
+            hid = lbgpsdo_sim.SimulatedHid.from_spec(os.environ["LBGPSDO_SIMULATE"])
+            return hid
         try:
             import hid as _hidmodule
         except ImportError as e:
@@ -2456,7 +2463,9 @@ def doctor():
 
     try:
         h = _hid()
-        if isinstance(h, _CythonHidapi):
+        if type(h).__name__ == "SimulatedHid":
+            add("hidapi", "ok", "simulated clocks (LBGPSDO_SIMULATE is set), no hardware is used")
+        elif isinstance(h, _CythonHidapi):
             add("hidapi", "ok", "python 'hidapi' package (python3-hid) loaded, using its %s module" % h.module.__name__)
         else:
             add("hidapi", "ok", "python 'hid' package and hidapi library loaded")
