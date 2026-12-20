@@ -1130,13 +1130,22 @@ class UBXParser(object):
         return messages
 
 
+    @staticmethod
+    def _svinfo_gnss(svid):
+        for first, last, name in (( 1, 32, "GPS" ), ( 65, 96, "GLONASS" ), ( 120, 158, "SBAS" ), ( 193, 197, "QZSS" )):
+            if first <= svid <= last:
+                return name
+        return "GLONASS" if svid == 255 else str(svid)
+
+
     @classmethod
     def decode(cls, msg_class, msg_id, payload):
         """
         Decode a single UBX message payload into a dictionary.
         """
 
-        if msg_class == 0x01 and msg_id == 0x07 and len(payload) >= 92:
+        # 84 bytes on a u-blox 7, 92 since the M8. The fields used are the same.
+        if msg_class == 0x01 and msg_id == 0x07 and len(payload) >= 84:
             ( itow, year, month, day, hour, minute, second, valid, tacc, nano,
               fixtype, flags, flags2, numsv, lon, lat, height, hmsl, hacc, vacc ) = \
                 struct.unpack("<IHBBBBBBIiBBBBiiiiII", payload[0:48])
@@ -1181,6 +1190,24 @@ class UBXParser(object):
                     'healthy': ( flags >> 4 ) & 0x03 == 1,
                 })
             return { 'type': "NAV-SAT", 'itow_ms': struct.unpack("<I", payload[0:4])[0], 'satellites': sats }
+
+        # Satellite list of receivers before the M8, which do not know NAV-SAT.
+        if msg_class == 0x01 and msg_id == 0x30 and len(payload) >= 8:
+            sats = []
+            for o in range(8, min(8 + 12 * payload[4], len(payload) - 11), 12):
+                _, svid, flags, quality, cno, elev, azim, prres = struct.unpack("<BBBBBbhi", payload[o:o + 12])
+                sats.append(
+                {
+                    'gnss':    cls._svinfo_gnss(svid),
+                    'svid':    svid,
+                    'cno':     cno,
+                    'elev':    elev,
+                    'azim':    azim,
+                    'used':    bool(flags & 0x01),
+                    'quality': quality & 0x0f,
+                    'healthy': not flags & 0x10,
+                })
+            return { 'type': "NAV-SVINFO", 'itow_ms': struct.unpack("<I", payload[0:4])[0], 'satellites': sats }
 
         if msg_class == 0x01 and msg_id == 0x22 and len(payload) >= 20:
             itow, bias, drift, tacc, facc = struct.unpack("<IiiII", payload[0:20])
@@ -1262,7 +1289,7 @@ class UBXParser(object):
         if pvt:
             for k in ( 'utc', 'fix', 'fix_ok', 'num_sv', 'lat', 'lon', 'alt_msl_m', 'h_acc_m', 'time_acc_ns', 'pdop' ):
                 result[k] = pvt[k]
-        sat = messages.get("NAV-SAT")
+        sat = messages.get("NAV-SAT") or messages.get("NAV-SVINFO")
         if sat:
             sats = sat['satellites']
             used = [ x for x in sats if x['used'] ]
@@ -1827,15 +1854,30 @@ class GPSDODevice(GPSDO):
         self._poll_ubx(0x0a, 0x04)
 
 
-    def poll_gps_hardware(self):
-        """
-        Request UBX MON-HW (antenna supervisor, noise, gain and jamming).
+    # Receiver version, antenna, fix and satellites. NAV-SVINFO is also known
+    # to the u-blox 7 of older clocks, NAV-SAT is not.
+    GPS_STATE_MESSAGES = [ ( 0x0a, 0x04 ), ( 0x0a, 0x09 ), ( 0x01, 0x07 ), ( 0x01, 0x30 ) ]
 
-        EXPERIMENTAL, see `enable_gps_stream()`. The answer arrives through
-        `read_gps()`.
+    def poll_gps_state(self, duration = 3.0, callback = None):
+        """
+        Ask the receiver once for its version, antenna status, fix and
+        satellites. This changes no receiver setting.
+
+        The receiver can have a fix while the status report of the clock says
+        "unlocked": seen on an LBE-1418 with a u-blox 7 and firmware 0x0117.
+
+        :returns: Same as `read_gps()`.
+        :rtype: dict
         """
 
-        self._poll_ubx(0x0a, 0x09)
+        latest = {}
+        stats = {}
+        for message in self.GPS_STATE_MESSAGES:
+            self._poll_ubx(*message)
+            result = self.read_gps(duration = duration / len(self.GPS_STATE_MESSAGES), callback = callback)
+            latest.update(result['messages'])
+            stats = { k: v + stats.get(k, 0) for k, v in result['stats'].items() }
+        return dict(result, messages = latest, summary = UBXParser.summary(latest), stats = stats)
 
 
     def _poll_ubx(self, msg_class, msg_id):
@@ -2799,13 +2841,7 @@ def command_gps(args):
                     "(1dd2:2211). Add --force to try it on this %s." % d.model)
             d.enable_gps_stream()
         if args.version:
-            if d.pid != 0x2211 and not args.force:
-                raise GPSDODeviceError("--version needs --force on this %s." % d.model)
             d.poll_gps_version()
-        if args.antenna:
-            if d.pid != 0x2211 and not args.force:
-                raise GPSDODeviceError("--antenna needs --force on this %s." % d.model)
-            d.poll_gps_hardware()
 
         def show(msg):
             if args.json:
@@ -2815,7 +2851,11 @@ def command_gps(args):
             sys.stdout.flush()
 
         duration = None if args.follow else args.duration
-        result = d.read_gps(duration = duration, callback = show if (args.follow or not args.json) else None)
+        callback = show if (args.follow or not args.json) else None
+        if args.poll:
+            result = d.poll_gps_state(duration = args.duration, callback = callback)
+        else:
+            result = d.read_gps(duration = duration, callback = callback)
 
         if args.json and not args.follow:
             _emit_json(result)
@@ -2833,7 +2873,7 @@ def _format_ubx(msg):
     if t == "NAV-PVT":
         return "%s  %-8s sats %2d  lat %+.6f  lon %+.6f  alt %.1f m  tAcc %d ns\n" % \
             ( msg['utc'], msg['fix'], msg['num_sv'], msg['lat'], msg['lon'], msg['alt_msl_m'], msg['time_acc_ns'] )
-    if t == "NAV-SAT":
+    if t in ( "NAV-SAT", "NAV-SVINFO" ):
         used = sum(1 for s in msg['satellites'] if s['used'])
         best = sorted(( s['cno'] for s in msg['satellites'] ), reverse = True)[:4]
         return "satellites: %d tracked, %d used, best C/N0 %s dBHz\n" % ( len(msg['satellites']), used, best )
@@ -3356,14 +3396,14 @@ def build_parser():
         help = "Request the u-blox receiver version (UBX MON-VER)")
 
     parser_gps.add_argument(
-        '--antenna',
+        '--poll',
         action = 'store_true',
-        help = "Request antenna status, noise and jamming (UBX MON-HW)")
+        help = "Ask the receiver once for version, antenna status, fix and satellites")
 
     parser_gps.add_argument(
         '--force',
         action = 'store_true',
-        help = "Allow --enable-stream, --version and --antenna on devices where they are untested")
+        help = "Allow --enable-stream on devices where it is untested")
 
     parser_gps.set_defaults(func = command_gps)
 

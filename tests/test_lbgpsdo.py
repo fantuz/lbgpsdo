@@ -713,17 +713,34 @@ def test_ubx_mon_hw():
     assert UBXParser.decode(0x0a, 0x09, mon_hw(antenna = 9))['antenna'] == "9"
 
 
-def test_cli_gps_antenna(fake, capsys):
-    msg = UBXParser.frame(0x0a, 0x09, mon_hw(antenna = 3))
-    dev = FakeHidDevice(status = 0x01, frames = [ bytes([ 1, 0x81 ]) + msg[0:62], bytes([ 1, 0x81 ]) + msg[62:].ljust(62, b"\xff") ])
-    fake(( 0x2211, dev ))
-    rc, out, _ = run(capsys, "gps", "--antenna", "-t", "0.2")
-    assert rc == 0 and "antenna: short, power on" in out
-    assert dev.sent == [ bytes([ 0, 8, 0x0a, 0x09, 0, 0 ]) + bytes(54) ]
+def in_frames(msg):
+    return [ bytes([ 1, 0x81 ]) + msg[i:i + 62].ljust(62, b"\xff") for i in range(0, len(msg), 62) ]
 
 
-def test_cli_gps_antenna_needs_force_on_1418(fake, capsys):
-    dev = FakeHidDevice()
+def svinfo(*sats):
+    p = struct.pack("<IBBH", 1000, len(sats), 3, 0)
+    for svid, flags, cno in sats:
+        p += struct.pack("<BBBBBbhi", 1, svid, flags, 4, cno, 45, 120, 0)
+    return UBXParser.frame(0x01, 0x30, p)
+
+
+def test_ubx_7_messages():
+    # NAV-PVT has 84 bytes on a u-blox 7 (protocol version 14).
+    pvt = UBXParser.decode(0x01, 0x07, nav_pvt()[6:6 + 84])
+    assert pvt['fix'] == "3D" and pvt['num_sv'] == 9 and pvt['pdop'] == 0
+    sat = UBXParser().feed(svinfo(( 28, 0x0d, 41 ), ( 120, 0x10, 0 ), ( 196, 0x00, 0 ), ( 255, 0x00, 7 )))[0]
+    assert [ x['gnss'] for x in sat['satellites'] ] == [ "GPS", "SBAS", "QZSS", "GLONASS" ]
+    assert [ x['used'] for x in sat['satellites'] ] == [ True, False, False, False ]
+    assert [ x['healthy'] for x in sat['satellites'] ] == [ True, False, True, True ]
+    summary = UBXParser.summary({ 'NAV-SVINFO': sat })
+    assert summary['satellites']['used'] == 1 and summary['satellites']['cno_max'] == 41
+
+
+def test_cli_gps_poll(fake, capsys):
+    frames = in_frames(UBXParser.frame(0x0a, 0x09, mon_hw(antenna = 3))) + in_frames(nav_pvt()) + in_frames(svinfo(( 28, 0x0d, 41 )))
+    dev = FakeHidDevice(status = 0x01, frames = frames)
     fake(( 0x2210, dev ))
-    rc, _, err = run(capsys, "gps", "--antenna", "-t", "0")
-    assert rc == 1 and "--force" in err and dev.sent == []
+    rc, out, _ = run(capsys, "gps", "--poll", "-t", "0.2")
+    assert rc == 0 and "antenna: short, power on" in out and "sats  9" in out and "1 used" in out
+    assert "messages: 3," in out
+    assert dev.sent == [ bytes([ 0, 8, c, i, 0, 0 ]) + bytes(54) for c, i in (( 0x0a, 4 ), ( 0x0a, 9 ), ( 1, 7 ), ( 1, 0x30 )) ]

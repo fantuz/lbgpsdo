@@ -583,7 +583,8 @@ $ ./lbgpsdo.py identify --out1 --seconds 3
 The `gps` command listens on the device's interrupt endpoint and decodes the
 u-blox UBX messages it carries: position, fix and dilution of precision
 (NAV-PVT, NAV-STATUS, NAV-DOP), UTC time and its accuracy (NAV-TIMEUTC),
-satellites with signal strength and health (NAV-SAT), receiver clock bias and
+satellites with signal strength and health (NAV-SAT, or NAV-SVINFO on older
+receivers), receiver clock bias and
 drift (NAV-CLOCK), the receiver version (MON-VER) and the antenna status with
 noise and jamming indicators (MON-HW). With `--json` the result
 includes a `summary` with satellites tracked and used per constellation and
@@ -593,14 +594,22 @@ nothing to the device.
 ```
 $ ./lbgpsdo.py gps --duration 5
 $ ./lbgpsdo.py gps --follow --json
+$ ./lbgpsdo.py gps --poll
 ```
 
+`--poll` asks the receiver once for its version, antenna status, fix and
+satellites, and changes no setting. Use it when the clock reports no GPS lock:
+an LBE-1418 with a u-blox 7 receiver and firmware 0x0117 reported `SAT
+unlocked` while its receiver had a 3D fix with 10 satellites. The output
+contains your position.
+
 The Mini only streams GPS data after a vendor command sequence, which
-`--enable-stream` sends; `--version` requests the receiver version and
-`--antenna` the antenna status. The stream and version commands were documented by the [lbe-142x](https://github.com/bvernoux/lbe-142x)
-project from USB captures of the Mini's vendor tool. They are untested on the
-dual output GPS Reference Clock (LBE-1418), so there you need `--force` to
-send them. If you try it, please report whether it works.
+`--enable-stream` sends; `--version` requests the receiver version. These
+commands were documented by the [lbe-142x](https://github.com/bvernoux/lbe-142x)
+project from USB captures of the Mini's vendor tool. `--version` and `--poll`
+also work on the dual output GPS Reference Clock (LBE-1418). The stream is
+untested there and needs `--force`. A u-blox 7 does not know NAV-SAT, which is
+one of the streamed messages.
 
 #### Analyzing configurations
 
