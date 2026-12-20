@@ -276,7 +276,9 @@ G42610    /dev/hidraw0: SAT unlocked  PLL locked    Loss: 1
 ```
 
 The output shows the lock status of satellite receiver and the PLL and contains
-the number of instants where the satellite connection was lost.
+the number of instants where the satellite connection was lost. The satellite
+status can be wrong, see
+[SAT unlocked although the receiver has a fix](#sat-unlocked-although-the-receiver-has-a-fix).
 
 If more than one device is present, you can limit the list to specific devices
 by applying a filter based on the serial number or the device path.
@@ -387,6 +389,19 @@ Configuration:
   --disable-out2        Disable output 2
   --level CURRENT       Output drive level in mA
 ```
+
+The drive level applies to both outputs. Measured on one LBE-1418, output 1 at
+10 MHz into a 50 Ω terminator:
+
+| `--level` | Peak to peak |
+|-----------|--------------|
+| 8         | 1.06 V       |
+| 16        | 1.56 V       |
+| 24        | 1.92 V       |
+| 32        | 2.10 V       |
+
+Terminate the cable with 50 Ω before connecting equipment. On an open cable the
+same output peaked at about +4.2 V and -2.4 V at 16 mA.
 
 To check the effect of your changes, append the `--show-freq` parameter. By
 appending `--pretend` the changes are only shown, but not uploaded to the
@@ -598,10 +613,8 @@ $ ./lbgpsdo.py gps --poll
 ```
 
 `--poll` asks the receiver once for its version, antenna status, fix and
-satellites, and changes no setting. Use it when the clock reports no GPS lock:
-an LBE-1418 with a u-blox 7 receiver and firmware 0x0117 reported `SAT
-unlocked` while its receiver had a 3D fix with 10 satellites. The output
-contains your position.
+satellites, and changes no setting. Use it when the clock reports no GPS lock.
+The output contains your position.
 
 The Mini only streams GPS data after a vendor command sequence, which
 `--enable-stream` sends; `--version` requests the receiver version. These
@@ -610,6 +623,26 @@ project from USB captures of the Mini's vendor tool. `--version` and `--poll`
 also work on the dual output GPS Reference Clock (LBE-1418). The stream is
 untested there and needs `--force`. A u-blox 7 does not know NAV-SAT, which is
 one of the streamed messages.
+
+#### SAT unlocked although the receiver has a fix
+
+An older LBE-1418 with a u-blox 7 receiver reports `SAT unlocked` since its
+owner updated it with the vendor's Firmware Doctor (USB `bcdDevice` 0x0117).
+Its receiver has a 3D fix with 7 to 10 satellites, and the 10 MHz output is
+still steered by GPS:
+
+* Compared with an oscilloscope's timebase, the output read 115 Hz high with a
+  fix, 99.9 Hz after a receiver cold start without antenna, and 115 Hz again
+  with a fix. The 1.6 ppm step matches the crystal drift the receiver reports.
+* An Airspy R2 running from the output measured 0.000 ± 0.002 ppm against a
+  DAB+ transmitter.
+
+On such a clock, check `PLL locked` in `status` and the fix in `gps --poll`.
+`status --check` returns 3 there, even when the output is good.
+
+After the cold start, the PLL stayed unlocked for almost 20 minutes although the
+fix had come back. Unplugging the clock and plugging it in again, with the antenna
+connected, locked it within 12 seconds.
 
 #### Analyzing configurations
 
@@ -768,11 +801,13 @@ The tests in `tests/` run without hardware against an emulated device
 (`python -m pytest tests`). The commands that existed before this fork
 (`list`, `status`, `detail`, `modify`, `backup`, `restore`, `identify`,
 `analyze`) were developed by the upstream author against real devices; this
-fork changes their error handling and adds options, which still need a check
-on hardware. `compute` and `preset apply` write through the same code path
-as `modify`. `monitor` and `doctor` only read. The `gps` command,
-`--enable-stream` and `--version` have not been tried on real hardware with
-this tool yet.
+fork changes their error handling and adds options. On a real LBE-1418 with a
+u-blox 7 (Debian 13, Debian's `python3-hid`), `list`, `status`, `detail`,
+`backup`, `doctor`, `monitor`, `gps`, `gps --version`, `gps --poll` and
+`modify --level` with its read-back check have been run. Not yet tried on hardware:
+`restore`, `identify`, frequency changes with `modify`, `compute` and
+`preset apply`, which write through the same code path, and
+`gps --enable-stream`.
 
 `lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
 them on a real LBE-1421. The LBE-1420 and LBE-1423 support, the read-back
