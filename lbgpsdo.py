@@ -45,8 +45,75 @@ def _hid():
             raise GPSDODeviceError(
                 "The python 'hid' package (and the hidapi library) is required "
                 "to access a device: %s" % e)
+        if not hasattr(_hidmodule, "Device") and hasattr(_hidmodule, "device"):
+            _hidmodule = _CythonHidapi(_hidmodule)
         hid = _hidmodule
     return hid
+
+
+class _CythonHidapi:
+    """
+    Make cython-hidapi look like pyhidapi.
+
+    Two python packages install a module named `hid`. PyPI's `hid` (pyhidapi)
+    has the class `Device`; PyPI's `hidapi`, which Debian and Ubuntu ship as
+    `python3-hid`, has `device` with another calling convention. The latter
+    also brings a separate `hidraw` module on Linux. It is preferred, because
+    the plain `hid` module then uses libusb, which needs access to the raw USB
+    device and takes the device away from the kernel driver.
+    """
+
+    def __init__(self, module):
+        if sys.platform.startswith("linux"):
+            try:
+                import hidraw
+                module = hidraw
+            except ImportError:
+                pass
+        self.module = module
+
+
+    def enumerate(self, vid = 0, pid = 0):
+        return self.module.enumerate(vid, pid)
+
+
+    def Device(self, path):
+        return _CythonHidapiDevice(self.module, path)
+
+
+
+class _CythonHidapiDevice:
+    """
+    An open device of cython-hidapi with the methods of `hid.Device`.
+    """
+
+    def __init__(self, module, path):
+        self.device = module.device()
+        self.device.open_path(path)
+
+
+    def _check(self, result):
+        # Depending on its version the library returns -1 instead of raising.
+        if isinstance(result, int) and result < 0:
+            raise OSError(self.device.error() or "transfer failed")
+        return result
+
+
+    def send_feature_report(self, data):
+        return self._check(self.device.send_feature_report(data))
+
+
+    def get_feature_report(self, report_id, size):
+        return bytes(self._check(self.device.get_feature_report(report_id, size)))
+
+
+    def read(self, size, timeout = None):
+        # A timeout of 0 means "wait forever" for cython-hidapi.
+        return bytes(self._check(self.device.read(size, 0 if timeout is None else max(1, timeout))))
+
+
+    def close(self):
+        self.device.close()
 
 
 
@@ -1063,13 +1130,22 @@ class UBXParser(object):
         return messages
 
 
+    @staticmethod
+    def _svinfo_gnss(svid):
+        for first, last, name in (( 1, 32, "GPS" ), ( 65, 96, "GLONASS" ), ( 120, 158, "SBAS" ), ( 193, 197, "QZSS" )):
+            if first <= svid <= last:
+                return name
+        return "GLONASS" if svid == 255 else str(svid)
+
+
     @classmethod
     def decode(cls, msg_class, msg_id, payload):
         """
         Decode a single UBX message payload into a dictionary.
         """
 
-        if msg_class == 0x01 and msg_id == 0x07 and len(payload) >= 92:
+        # 84 bytes on a u-blox 7, 92 since the M8. The fields used are the same.
+        if msg_class == 0x01 and msg_id == 0x07 and len(payload) >= 84:
             ( itow, year, month, day, hour, minute, second, valid, tacc, nano,
               fixtype, flags, flags2, numsv, lon, lat, height, hmsl, hacc, vacc ) = \
                 struct.unpack("<IHBBBBBBIiBBBBiiiiII", payload[0:48])
@@ -1114,6 +1190,24 @@ class UBXParser(object):
                     'healthy': ( flags >> 4 ) & 0x03 == 1,
                 })
             return { 'type': "NAV-SAT", 'itow_ms': struct.unpack("<I", payload[0:4])[0], 'satellites': sats }
+
+        # Satellite list of receivers before the M8, which do not know NAV-SAT.
+        if msg_class == 0x01 and msg_id == 0x30 and len(payload) >= 8:
+            sats = []
+            for o in range(8, min(8 + 12 * payload[4], len(payload) - 11), 12):
+                _, svid, flags, quality, cno, elev, azim, prres = struct.unpack("<BBBBBbhi", payload[o:o + 12])
+                sats.append(
+                {
+                    'gnss':    cls._svinfo_gnss(svid),
+                    'svid':    svid,
+                    'cno':     cno,
+                    'elev':    elev,
+                    'azim':    azim,
+                    'used':    bool(flags & 0x01),
+                    'quality': quality & 0x0f,
+                    'healthy': not flags & 0x10,
+                })
+            return { 'type': "NAV-SVINFO", 'itow_ms': struct.unpack("<I", payload[0:4])[0], 'satellites': sats }
 
         if msg_class == 0x01 and msg_id == 0x22 and len(payload) >= 20:
             itow, bias, drift, tacc, facc = struct.unpack("<IiiII", payload[0:20])
@@ -1161,6 +1255,24 @@ class UBXParser(object):
             ext = [ text(payload[o:o + 30]) for o in range(40, len(payload) - 29, 30) ]
             return { 'type': "MON-VER", 'sw_version': text(payload[0:30]), 'hw_version': text(payload[30:40]), 'extensions': ext }
 
+        if msg_class == 0x0a and msg_id == 0x09 and len(payload) == 60:
+            noise, agc, antenna, power, flags = struct.unpack("<HHBBB", payload[16:23])
+            name = lambda names, v: names[v] if v < len(names) else str(v)
+            return \
+            {
+                'type':           "MON-HW",
+                'noise':          noise,
+                'agc':            agc,
+                'agc_percent':    round(100 * agc / 8191, 1),
+                'antenna':        name(( "init", "unknown", "OK", "short", "open" ), antenna),
+                'antenna_power':  name(( "off", "on", "unknown" ), power),
+                'rtc_calibrated': bool(flags & 0x01),
+                'safe_boot':      bool(flags & 0x02),
+                'jamming':        ( "unknown", "ok", "warning", "critical" )[(flags >> 2) & 0x03],
+                'crystal_absent': bool(flags & 0x10),
+                'cw_jamming':     payload[45],
+            }
+
         return { 'type': "UBX-%02X-%02X" % ( msg_class, msg_id ), 'payload': payload.hex() }
 
 
@@ -1177,7 +1289,7 @@ class UBXParser(object):
         if pvt:
             for k in ( 'utc', 'fix', 'fix_ok', 'num_sv', 'lat', 'lon', 'alt_msl_m', 'h_acc_m', 'time_acc_ns', 'pdop' ):
                 result[k] = pvt[k]
-        sat = messages.get("NAV-SAT")
+        sat = messages.get("NAV-SAT") or messages.get("NAV-SVINFO")
         if sat:
             sats = sat['satellites']
             used = [ x for x in sats if x['used'] ]
@@ -1739,10 +1851,41 @@ class GPSDODevice(GPSDO):
         `read_gps()`.
         """
 
+        self._poll_ubx(0x0a, 0x04)
+
+
+    # Receiver version, antenna, fix and satellites. NAV-SVINFO is also known
+    # to the u-blox 7 of older clocks, NAV-SAT is not.
+    GPS_STATE_MESSAGES = [ ( 0x0a, 0x04 ), ( 0x0a, 0x09 ), ( 0x01, 0x07 ), ( 0x01, 0x30 ) ]
+
+    def poll_gps_state(self, duration = 3.0, callback = None):
+        """
+        Ask the receiver once for its version, antenna status, fix and
+        satellites. This changes no receiver setting.
+
+        The receiver can have a fix while the status report of the clock says
+        "unlocked": seen on an LBE-1418 with a u-blox 7 and firmware 0x0117.
+
+        :returns: Same as `read_gps()`.
+        :rtype: dict
+        """
+
+        latest = {}
+        stats = {}
+        for message in self.GPS_STATE_MESSAGES:
+            self._poll_ubx(*message)
+            result = self.read_gps(duration = duration / len(self.GPS_STATE_MESSAGES), callback = callback)
+            latest.update(result['messages'])
+            stats = { k: v + stats.get(k, 0) for k, v in result['stats'].items() }
+        return dict(result, messages = latest, summary = UBXParser.summary(latest), stats = stats)
+
+
+    def _poll_ubx(self, msg_class, msg_id):
+        # A UBX message without payload asks the receiver for that message.
         buf = 60 * [ 0 ]
-        buf[0] = 0
+        buf[0] = 0 # Report ID must be zero
         buf[1] = self._COMMAND_UBX_WRAP
-        buf[2:6] = [ 0x0a, 0x04, 0x00, 0x00 ]
+        buf[2:6] = [ msg_class, msg_id, 0x00, 0x00 ]
         self._send(buf)
 
 
@@ -2303,6 +2446,7 @@ def doctor():
 
     import os
     import platform
+    import re
     checks = []
 
     def add(check, status, detail):
@@ -2311,14 +2455,20 @@ def doctor():
     add("python", "ok" if sys.version_info >= ( 3, 9 ) else "warn", "Python %s" % platform.python_version())
 
     try:
-        _hid()
-        add("hidapi", "ok", "python 'hid' package and hidapi library loaded")
+        h = _hid()
+        if isinstance(h, _CythonHidapi):
+            add("hidapi", "ok", "python 'hidapi' package (python3-hid) loaded, using its %s module" % h.module.__name__)
+        else:
+            add("hidapi", "ok", "python 'hid' package and hidapi library loaded")
     except GPSDODeviceError as e:
-        add("hidapi", "fail", "%s. Install the hidapi library (Debian/Ubuntu: apt install libhidapi-hidraw0) and 'pip install hid'." % e)
+        add("hidapi", "fail", "%s. Install the hidapi library (Debian/Ubuntu: apt install python3-hid, or libhidapi-hidraw0 and 'pip install hid')." % e)
         return checks
 
+    # /lib is a link to /usr/lib on merged-usr systems, look there only once.
+    # Match the vendor ID attribute, as "1dd2" also occurs in the partition
+    # type GUIDs of other rule files.
     rules = []
-    for directory in UDEV_RULE_DIRS:
+    for directory in dict.fromkeys(os.path.realpath(d) for d in UDEV_RULE_DIRS):
         try:
             names = sorted(os.listdir(directory))
         except OSError:
@@ -2327,7 +2477,7 @@ def doctor():
             path = os.path.join(directory, fn)
             try:
                 with open(path) as f:
-                    if "1dd2" in f.read():
+                    if re.search(r'idVendors?\}\s*==\s*"[^"]*1dd2', f.read(), re.IGNORECASE):
                         rules.append(path)
             except OSError:
                 pass
@@ -2373,8 +2523,8 @@ def doctor():
                   "locked" if st['sat_lock'] else "NOT locked",
                   "locked" if st['pll_lock'] else "NOT locked",
                   st['loss_count'],
-                  "%.0f Hz" % freq['fout1'] if freq['fout1'] is not None else "?",
-                  "%.0f Hz" % freq['fout2'] if freq['fout2'] is not None else "?" ))
+                  ( "%.0f Hz" % freq['fout1'] if freq['fout1'] is not None else "?" ) + ( "" if d.out1 else " (off)" ),
+                  ( "%.0f Hz" % freq['fout2'] if freq['fout2'] is not None else "?" ) + ( "" if d.out2 else " (off)" ) ))
         except GPSDODeviceError as e:
             add(name, "fail", str(e))
 
@@ -2691,8 +2841,6 @@ def command_gps(args):
                     "(1dd2:2211). Add --force to try it on this %s." % d.model)
             d.enable_gps_stream()
         if args.version:
-            if d.pid != 0x2211 and not args.force:
-                raise GPSDODeviceError("--version needs --force on this %s." % d.model)
             d.poll_gps_version()
 
         def show(msg):
@@ -2703,7 +2851,11 @@ def command_gps(args):
             sys.stdout.flush()
 
         duration = None if args.follow else args.duration
-        result = d.read_gps(duration = duration, callback = show if (args.follow or not args.json) else None)
+        callback = show if (args.follow or not args.json) else None
+        if args.poll:
+            result = d.poll_gps_state(duration = args.duration, callback = callback)
+        else:
+            result = d.read_gps(duration = duration, callback = callback)
 
         if args.json and not args.follow:
             _emit_json(result)
@@ -2721,7 +2873,7 @@ def _format_ubx(msg):
     if t == "NAV-PVT":
         return "%s  %-8s sats %2d  lat %+.6f  lon %+.6f  alt %.1f m  tAcc %d ns\n" % \
             ( msg['utc'], msg['fix'], msg['num_sv'], msg['lat'], msg['lon'], msg['alt_msl_m'], msg['time_acc_ns'] )
-    if t == "NAV-SAT":
+    if t in ( "NAV-SAT", "NAV-SVINFO" ):
         used = sum(1 for s in msg['satellites'] if s['used'])
         best = sorted(( s['cno'] for s in msg['satellites'] ), reverse = True)[:4]
         return "satellites: %d tracked, %d used, best C/N0 %s dBHz\n" % ( len(msg['satellites']), used, best )
@@ -2736,6 +2888,9 @@ def _format_ubx(msg):
         return "UTC %s  accuracy %d ns  valid %s\n" % ( msg['utc'], msg['time_acc_ns'], msg['utc_valid'] )
     if t == "MON-VER":
         return "u-blox receiver: SW %s  HW %s  %s\n" % ( msg['sw_version'], msg['hw_version'], " | ".join(msg['extensions']) )
+    if t == "MON-HW":
+        return "antenna: %s, power %s  noise %d  gain %.1f %%  jamming %s\n" % \
+            ( msg['antenna'], msg['antenna_power'], msg['noise'], msg['agc_percent'], msg['jamming'] )
     return "%s (%d bytes)\n" % ( t, len(msg.get('payload', "")) // 2 )
 
 
@@ -3241,9 +3396,14 @@ def build_parser():
         help = "Request the u-blox receiver version (UBX MON-VER)")
 
     parser_gps.add_argument(
+        '--poll',
+        action = 'store_true',
+        help = "Ask the receiver once for version, antenna status, fix and satellites")
+
+    parser_gps.add_argument(
         '--force',
         action = 'store_true',
-        help = "Allow --enable-stream and --version on devices where they are untested")
+        help = "Allow --enable-stream on devices where it is untested")
 
     parser_gps.set_defaults(func = command_gps)
 
