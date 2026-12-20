@@ -1440,8 +1440,12 @@ class SmokeTest(object):
 
     def _steps(self):
         app = self.app
+
+        def editable():
+            return app.write_button.instate([ "!disabled" ]) and not app.busy()
+
         yield "waiting for the first status with PLL lock", lambda: app.snapshot is not None and app.snapshot['status'] and app.snapshot['status']['pll_lock'] \
-            and app.editor_filled
+            and app.editor_filled and editable()
         self.check(app.freq_vars[1].get() == "10 MHz" and app.freq_vars[2].get() == "25 MHz",
                    "editor shows %r / %r" % ( app.freq_vars[1].get(), app.freq_vars[2].get() ))
 
@@ -1470,7 +1474,9 @@ class SmokeTest(object):
         self.check(freq['fout2'] == 27000000 and freq['fout1'] == 10000000 and cfg.level == 3,
                    "clock has %s / %s at level %s" % ( freq['fout1'], freq['fout2'], cfg.level ))
 
-        yield "waiting for the status after the write", lambda: app.snapshot and not app.editor_dirty and app.freq_vars[2].get() == "27 MHz"
+        # The status read after the write enables the editor again.
+        yield "waiting for the status after the write", lambda: app.snapshot and app.snapshot['config']['level'] == 3 \
+            and not app.editor_dirty and app.freq_vars[2].get() == "27 MHz" and editable()
         app.last_write = None
         sent = len(self.clock().commands)
         app.out_vars[2].set(False)
@@ -1482,7 +1488,8 @@ class SmokeTest(object):
         self.check(self.clock().state[0] == 1, "output 2 still on")
         self.check(self.confirmations[-1][1] == "", "PLL warning shown for an output switch")
 
-        yield "waiting for the status with output 2 off", lambda: 'snapshot' not in app.pending and app.snapshot and not app.snapshot['config']['out2']
+        yield "waiting for the status with output 2 off", lambda: app.snapshot and not app.snapshot['config']['out2'] \
+            and not app.editor_dirty and editable()
         app.last_write = None
         app.restore_file(backup)
         yield "restoring the backup", lambda: app.last_write is not None
