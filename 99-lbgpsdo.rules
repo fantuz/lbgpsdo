@@ -1,8 +1,13 @@
 # Leo Bodnar GPS Reference Clocks (vendor 1dd2).
 #   2210  GPS Reference Clock, dual output (LBE-1418 family)  lbgpsdo.py
 #   2211  Mini GPS Reference Clock                            lbgpsdo.py
-#   2443  LBE-1420                                             lbe142x.py (not yet)
+#   2443  LBE-1420                                             lbe142x.py
 #   2444  LBE-1421                                             lbe142x.py
+#   226f  LBE-1423                                             lbe142x.py
+#
+# The LBE-1421/1423 also have a USB serial port (/dev/ttyACM*) with the GPS
+# NMEA stream, used by 'lbe142x.py monitor'. It belongs to the "dialout"
+# group on Debian and Ubuntu; the last rule also gives the "usb" group access.
 #
 # Members of the "usb" group get access. TAG+="uaccess" also gives the user
 # logged in at the console access without any group membership.
@@ -10,3 +15,5 @@ KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2210", GROUP="usb
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2211", GROUP="usb", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2443", GROUP="usb", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444", GROUP="usb", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="226f", GROUP="usb", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1dd2", GROUP="usb", MODE="0660", TAG+="uaccess"

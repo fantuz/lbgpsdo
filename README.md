@@ -9,7 +9,9 @@ devices. The provided tools support the following devices:
 |--------------|-------------|-----------------------------------------------------------------|
 | `lbgpsdo.py` | `1dd2:2210` | Classic dual output "GPS Reference Clock" (part LBE-1418), Si5328 PLL, 450 Hz to 800 MHz |
 | `lbgpsdo.py` | `1dd2:2211` | Classic "Mini GPS Reference Clock", single output               |
-| `lbe142x.py` | `1dd2:2444` | LBE-1421 GPSDO Locked Clock Source                              |
+| `lbe142x.py` | `1dd2:2443` | LBE-1420, single output up to 1.6 GHz                           |
+| `lbe142x.py` | `1dd2:2444` | LBE-1421 GPSDO Locked Clock Source, two outputs up to 1.4 GHz   |
+| `lbe142x.py` | `1dd2:226f` | LBE-1423, same protocol as the LBE-1421                         |
 
 Leo Bodnar sold the classic dual output unit as "Precision GPS Reference
 Clock", part number LBE-1418; it has been replaced by the LBE-1421. Run
@@ -147,6 +149,7 @@ Device information
 VID, PID:     0x1dd2:0x2444
 Device:       /dev/hidraw1
 Product:      LBE-1421 GPSDO Locked Clock Source
+Model:        LBE-1421
 Manufacturer: Leo Bodnar Electronics
 S/N:          0C7BB80E7123
 Firmware:     1.9
@@ -164,6 +167,12 @@ Output 1:      10000000 Hz  level: NORMAL
 Output 2:      25000000 Hz  level: NORMAL
 ```
 
+The LBE-1420 has one output and doesn't report whether it is enabled.
+
+`detail --json` and `list --json` give the same as JSON. `status` prints one
+line per device; `status --check` exits with 0 if every device has GPS and
+PLL lock, 3 if not, and 1 if no device was found.
+
 #### Modify configuration
 
 You can alter the configuration of a device by means of the `modify` command.
@@ -176,25 +185,35 @@ to 25MHz.
 $ ./lbe142x.py modify --f1 10000000 --f2 25000000
 ```
 
+Without `--save` a frequency is temporary and lost at power off; with
+`--save` it is stored in flash. Frequencies are whole Hz (`10e6` is accepted)
+and checked against the model's range (1 Hz to 1.6 GHz on the LBE-1420, 1 Hz
+to 1.4 GHz on the LBE-1421/1423) before anything is sent. Settings that only
+exist on the LBE-1421/1423 (output 2, 1PPS) are refused on the LBE-1420.
+After the change the status is read back and the command fails if it doesn't
+match; `--no-verify` skips that.
+
 To see the available parameters use the help feature of the command.
 
 ```
 Configuration:
-  --f1 HZ            Output 1 frequency
-  --f2 HZ            Output 2 frequency
-  --save             Save frequency to flash memory
+  --f1 HZ            Output 1 frequency in Hz (e.g. 10000000 or 10e6)
+  --f2 HZ            Output 2 frequency in Hz (LBE-1421/1423)
+  --save             Save the frequencies to flash memory (default: temporary
+                     until power off)
   --pll              Set PLL mode
   --fll              Set FLL mode
   --enable1          Enable output 1
   --disable1         Disable output 1
-  --pps-enable       Enable PPS signal on output 1
-  --pps-disable      Enable PPS signal on output 1
+  --pps-enable       Enable PPS signal on output 1 (LBE-1421/1423)
+  --pps-disable      Disable PPS signal on output 1 (LBE-1421/1423)
   --level1-low       Output 1 drive low level
   --level1-normal    Output 1 drive normal level
   --enable2          Enable output 2
   --disable2         Disable output 2
   --level2-low       Output 2 drive low level
   --level2-normal    Output 2 drive normal level
+  --no-verify        Don't read the status back after the change
 ```
 
 #### Identify device
@@ -204,6 +223,24 @@ The `identify` command let the channels LEDs blink to identify the device.
 ```
 $ ./lbe142x.py identify
 ```
+
+#### GPS monitor and 1PPS timing
+
+The LBE-1421 and LBE-1423 also appear as a USB serial port (`/dev/ttyACM*`)
+which carries the NMEA output of the GPS receiver; the 1PPS signal drives the
+port's DCD line. `monitor` finds that port through sysfs (or take `--port`),
+and prints position, fix, satellites and the measured 1PPS interval once per
+second; `--json` prints one JSON object per line.
+
+```
+$ ./lbe142x.py monitor
+2026-12-20 12:35:19.00  3D     used  8/12  lat +47.376900 lon +8.541700 alt 450.2 m  PPS 10 edges, interval 1000.0 ms (min 999.0, max 1001.0)
+```
+
+The interval is measured with the computer's clock while polling the DCD
+line every 20 ms, so it shows whether the 1PPS is present and roughly
+regular. It is not a precision timing measurement. Access to the serial port
+needs the `dialout` group or the udev rule.
 
 ### Classic GPSDO
 
@@ -721,6 +758,11 @@ on hardware. `compute` and `preset apply` write through the same code path
 as `modify`. `monitor` and `doctor` only read. The `gps` command,
 `--enable-stream` and `--version` have not been tried on real hardware with
 this tool yet.
+
+`lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
+them on a real LBE-1421. The LBE-1420 and LBE-1423 support, the read-back
+check and `monitor` follow the lbe-142x project's protocol notes and are
+untested on hardware with this tool.
 
 Acknowledgements
 ----------------
