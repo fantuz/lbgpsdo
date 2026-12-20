@@ -76,7 +76,8 @@ def prepare(folder, repo):
         "## Downloads", "",
         *rows, "",
         "Each archive holds the desktop app (`lbgpsdo-gui`, on macOS `lbgpsdo.app`) and the command line "
-        "tool `lbgpsdo`. The builds are not signed and the macOS app is not notarized; see "
+        "tools `lbgpsdo` and `lbe142x` (for the LBE-1420, LBE-1421 and LBE-1423). The builds are not "
+        "signed and the macOS app is not notarized; see "
         "[the desktop app guide](%s/blob/%s/docs/desktop.md) for the first start on each system." % ( base, TAG ), "",
         "Check a download against [SHA256SUMS](%s/SHA256SUMS) with `shasum -a 256 FILE` or "
         "`Get-FileHash FILE -Algorithm SHA256`. Every archive also exists without the version in its "
