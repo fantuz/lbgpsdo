@@ -2853,6 +2853,8 @@ def survey_summary(samples, sky = None):
 
     n = len(samples)
     answered = [ x for x in samples if x['answered'] ]
+    # Samples where one of the answers is missing: no fix data or no satellite list.
+    partial = [ x for x in answered if x['fix_ok'] is None or x['sats_tracked'] is None ]
     def pct(number):
         return round(100 * number / n, 1) if n else None
 
@@ -2865,6 +2867,7 @@ def survey_summary(samples, sky = None):
         'samples':            n,
         'duration_s':         round(samples[-1]['elapsed_s'], 1) if samples else 0,
         'receiver_answered':  len(answered),
+        'incomplete_answers': len(partial),
         'fix_percent':        pct(len(fixed)),
         'fix_3d_percent':     pct(sum(1 for x in fixed if x['fix'] == "3D")),
         'fix_lost':           sum(1 for a, b in zip(samples, samples[1:]) if a['fix_ok'] and b['fix_ok'] is False),
@@ -2889,8 +2892,12 @@ def survey_summary(samples, sky = None):
     if n and not answered:
         notes.append("The receiver never answered; this clock may not pass receiver queries through.")
     elif n:
-        if summary['fix_percent'] < 100:
-            notes.append("The receiver had no valid fix in %d of %d samples." % ( n - len(fixed), n ))
+        if partial:
+            notes.append("%d of %d samples miss part of the receiver's answer (fix or satellites); another program "
+                         "using the clock at the same time can take answers away." % ( len(partial), n ))
+        nofix = sum(1 for x in samples if x['fix_ok'] is False)
+        if nofix:
+            notes.append("The receiver had no valid fix in %d of %d samples." % ( nofix, n ))
         if summary['fix_lost']:
             notes.append("The fix was lost %d times." % summary['fix_lost'])
         if summary['cno_best'] is not None and summary['cno_best'] < SELFTEST_MIN_CNO:
@@ -2991,9 +2998,14 @@ def _survey_line(x):
     if not x['answered']:
         rx = "receiver did not answer"
     else:
-        rx = "%-7s" % ( "no fix" if x['fix'] in ( None, "no fix" ) else x['fix'] + ( "" if x['fix_ok'] else "?" ) )
+        if x['fix'] is None:
+            rx = "no fix answer"
+        else:
+            rx = "%-7s" % ( "no fix" if x['fix'] == "no fix" else x['fix'] + ( "" if x['fix_ok'] else "?" ) )
         if x['sats_used'] is not None:
             rx += " %2d/%-2d sats" % ( x['sats_used'], x['sats_tracked'] )
+        else:
+            rx += "  no satellite answer"
         if x['cno_used_mean'] is not None:
             rx += "  %4.1f dB-Hz" % x['cno_used_mean']
         if x['time_acc_ns'] is not None:
@@ -3008,7 +3020,9 @@ def _survey_line(x):
 
 def _survey_text(summary):
     s = summary
-    out = [ "Survey: %d samples over %s s, receiver answered %d" % ( s['samples'], s['duration_s'], s['receiver_answered'] ) ]
+    out = [ "Survey: %d samples over %s s, receiver answered %d%s" % \
+            ( s['samples'], s['duration_s'], s['receiver_answered'],
+              " (%d incompletely)" % s['incomplete_answers'] if s['incomplete_answers'] else "" ) ]
     if s['samples']:
         out.append("  fix %s %% of the time (3D %s %%), lost %d times; locked %s %%, PLL %s %%, clock's GPS flag %s %%" % \
                    ( s['fix_percent'], s['fix_3d_percent'], s['fix_lost'], s['locked_percent'],
@@ -3080,7 +3094,8 @@ def selftest(d, reports = 10):
     add("device", "warn" if d.serial in ( "", "0000000000" ) else "ok",
         "%s (%04x:%04x), serial %s, firmware %s%s" % \
         ( d.model, d.vid, d.pid, d.serial or "(none)", d.firmware,
-          ". The serial number reads 0000000000 when the clock starts without antenna; unplug and replug it with the antenna on"
+          ". The clock reports no serial number; this was seen after starting it without antenna, "
+          "so try unplugging and replugging it with the antenna connected"
           if d.serial == "0000000000" else "" ),
         { 'usb_id': "%04x:%04x" % ( d.vid, d.pid ), 'serial': d.serial, 'firmware': d.firmware })
 

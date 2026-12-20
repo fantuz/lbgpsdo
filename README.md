@@ -732,7 +732,9 @@ compass directions and three elevation bands) and points out directions that
 are 6 dB or more weaker than the rest, which usually means something blocks
 the antenna's view there. `--csv FILE` writes every sample to a file. A survey
 is read-only and never records the position; Ctrl-C ends it early with a
-summary of the samples so far.
+summary of the samples so far. Don't let other programs read the clock during
+a survey (`sdrbox gpsdo status`, for example): they can take a receiver answer
+away, which the sample then marks as "no fix answer" or "no satellite answer".
 
 ```
 $ ./lbgpsdo.py gps --survey 600 --csv antenna-roof.csv
@@ -781,6 +783,9 @@ On such a clock, use `status --receiver --check`, `monitor --receiver` and
 `doctor --receiver`: they show the clock's flag and the receiver's fix side by
 side and judge the lock by the PLL and the fix. Plain `status --check` returns
 3 there, even when the output is good. `selftest` flags the case as a warning.
+On the clock described here, `status --receiver --check` returns 0, and a two
+minute `gps --survey` showed a 3D fix in every sample with 8 to 10 satellites
+used, while the clock's flag said unlocked in every sample.
 
 After the cold start, the PLL stayed unlocked for almost 20 minutes although the
 fix had come back. Unplugging the clock and plugging it in again, with the antenna
@@ -970,10 +975,10 @@ u-blox 7 (Debian 13, Debian's `python3-hid`), `list`, `status`, `detail`,
 `modify --level` with its read-back check have been run. Not yet tried on hardware:
 `restore`, `identify`, frequency changes with `modify`, `compute` and
 `preset apply`, which write through the same code path, and
-`gps --enable-stream`. New in 0.4.0 and only tried against the simulated
-clock so far: `selftest`, `gps --survey` and the `--receiver` option of
-`status`, `monitor` and `doctor`; they use the same receiver queries as
-`gps --poll`.
+`gps --enable-stream`. New in 0.4.0 and run on that LBE-1418 too: `selftest`,
+`status --receiver --check`, `doctor --receiver`, `monitor --receiver`,
+`gps --survey` and `lbe142x.py list` with `python3-hid`; the clock's settings
+were the same before and after.
 
 Desktop app: built and smoke tested by CI on Windows, macOS and Linux (x64 and
 Arm64) against the simulated clock. It uses the code paths of `status`,

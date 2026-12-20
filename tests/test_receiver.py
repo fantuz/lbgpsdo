@@ -284,7 +284,7 @@ def test_selftest_warns_about_zero_serial(sim, capsys):
     h = sim("normal")
     h.clocks[0].serial = "0000000000"
     rc, out, _ = run(capsys, "selftest", "--reports", "2")
-    assert "[WARN] device" in out and "without antenna" in out
+    assert "[WARN] device" in out and "no serial number" in out
 
 
 #
@@ -321,6 +321,28 @@ def test_survey_json_counts_fix_loss(sim, capsys, monkeypatch):
     assert s['samples'] == 5 and s['fix_lost'] == 1 and s['fix_percent'] == 60.0
     assert "no valid fix in 2 of 5 samples" in " ".join(s['notes'])
     assert no_position(json.dumps(result))
+
+
+def test_survey_says_when_an_answer_is_missing(sim, capsys, monkeypatch):
+    h = sim("ublox7")
+    clock = h.clocks[0]
+    original = clock._ubx_payload
+    polls = []
+
+    def payload(c, i):
+        if ( c, i ) == ( 0x01, 0x30 ):
+            polls.append(1)
+            if len(polls) == 2:
+                return None         # the second satellite answer gets lost
+        return original(c, i)
+
+    monkeypatch.setattr(clock, "_ubx_payload", payload)
+    monkeypatch.setattr(lbgpsdo.GPSDODevice, "POLL_MIN_WAIT_S", 0.1)
+    rc, out, _ = run(capsys, "gps", "--survey", "0.2", "--interval", "0.1", "-t", "0.4")
+    assert rc == 0
+    assert "no satellite answer" in out
+    assert "receiver answered 3 (1 incompletely)" in out
+    assert "miss part of the receiver's answer" in out
 
 
 def test_survey_names_weak_sky_sectors():
