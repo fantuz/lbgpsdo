@@ -33,7 +33,7 @@ import sys
 import time
 
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 hid = None
@@ -47,8 +47,25 @@ def _hid():
             raise GPSDODeviceError(
                 "The python 'hid' package (and the hidapi library) is required "
                 "to access a device: %s" % e)
+        if not hasattr(_hidmodule, "Device") and hasattr(_hidmodule, "device"):
+            # PyPI's 'hidapi' (Debian and Ubuntu: python3-hid) has another
+            # interface than PyPI's 'hid'. lbgpsdo.py has the adapter, which
+            # also prefers the hidraw module on Linux.
+            from lbgpsdo import _CythonHidapi
+            _hidmodule = _CythonHidapi(_hidmodule)
         hid = _hidmodule
     return hid
+
+
+def firmware_version(release):
+    """
+    Firmware version from the USB release number (bcdDevice), which is
+    binary coded decimal: 0x0109 is version 1.09.
+    """
+
+    if all(c in "0123456789" for c in "%04x" % release):
+        return "%x.%02x" % ( release >> 8, release & 0xff )
+    return "%d.%d" % ( release >> 8, release & 0xff )
 
 
 
@@ -228,6 +245,7 @@ class GPSDODevice(object):
         self.serial        =  dinfo['serial_number']
         self.version_major = (dinfo['release_number'] & 0xff00) >> 8
         self.version_minor =  dinfo['release_number'] & 0x00ff
+        self.firmware      =  firmware_version(dinfo['release_number'])
         self.spec          =  MODELS[self.pid]
         self.model         =  self.spec['name']
 
@@ -340,7 +358,7 @@ class GPSDODevice(object):
             'product':      self.product,
             'manufacturer': self.manufacturer,
             'serial':       self.serial,
-            'firmware':     "%d.%d" % ( self.version_major, self.version_minor ),
+            'firmware':     self.firmware,
             'status':
             {
                 'sat_lock':    self.sat_lock,
@@ -516,7 +534,7 @@ class GPSDODevice(object):
         result += "Model:        %s\n"            % self.model
         result += "Manufacturer: %s\n"            % self.manufacturer
         result += "S/N:          %s\n"            % self.serial
-        result += "Firmware:     %d.%d\n"         % ( self.version_major, self.version_minor )
+        result += "Firmware:     %s\n"            % self.firmware
         result += "\n"
 
         result += "Device status\n"

@@ -1,0 +1,416 @@
+"""
+Tests for the desktop window (lbgpsdo_gui.py) and the simulated clock
+(lbgpsdo_sim.py). The logic tests need neither a display nor tkinter; the
+window test runs only where tkinter and a display are available.
+"""
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from fractions import Fraction
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import lbgpsdo                                         # noqa: E402
+import lbgpsdo_gui as gui                              # noqa: E402
+import lbgpsdo_sim                                     # noqa: E402
+from lbgpsdo import GPSDO, GPSDOConfigurationException, UBXParser   # noqa: E402
+
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+
+
+@pytest.fixture
+def sim(monkeypatch):
+    def install(*kinds):
+        h = lbgpsdo_sim.SimulatedHid(kinds or ( "normal", ))
+        monkeypatch.setattr(lbgpsdo, "hid", h)
+        return h
+    return install
+
+
+@pytest.fixture
+def backups(tmp_path, monkeypatch):
+    monkeypatch.setenv("LBGPSDO_BACKUPS", str(tmp_path / "backups"))
+    return tmp_path / "backups"
+
+
+def session(h, index = 0):
+    return gui.ClockSession(h.clocks[index].dinfo())
+
+
+#
+# Frequencies
+#
+
+@pytest.mark.parametrize("text, hz", [
+    ( "10 MHz", 10000000 ),
+    ( "10M", 10000000 ),
+    ( "10mhz", 10000000 ),
+    ( "28.8 MHz", 28800000 ),
+    ( "28,8 MHz", 28800000 ),
+    ( "10e6", 10000000 ),
+    ( "25000000", 25000000 ),
+    ( "25 000 000 Hz", 25000000 ),
+    ( "1.5 kHz", 1500 ),
+    ( "450", 450 ),
+    ( "1000000/3", Fraction(1000000, 3) ),
+    ( "1000000/3 Hz", Fraction(1000000, 3) ),
+])
+def test_parse_frequency(text, hz):
+    assert gui.parse_frequency(text) == hz
+
+
+@pytest.mark.parametrize("text", [ "", "MHz", "ten", "0", "-5 MHz", "10 MHzz" ])
+def test_parse_frequency_rejects(text):
+    with pytest.raises(GPSDOConfigurationException):
+        gui.parse_frequency(text)
+
+
+@pytest.mark.parametrize("value, text", [
+    ( 10000000, "10 MHz" ),
+    ( 28800000, "28.8 MHz" ),
+    ( 10700001, "10.700001 MHz" ),
+    ( 1500, "1.5 kHz" ),
+    ( 450, "450 Hz" ),
+    ( Fraction(1000000, 3), "1000000/3 Hz" ),
+    ( None, "?" ),
+])
+def test_format_frequency(value, text):
+    assert gui.format_frequency(value) == text
+
+
+@pytest.mark.parametrize("value", [ 10000000, 28800000, 10700001, 1500, 450, Fraction(1000000, 3), 808000000 ])
+def test_format_parse_round_trip(value):
+    assert gui.parse_frequency(gui.format_frequency(value)) == value
+
+
+def test_level_text_uses_measured_levels():
+    assert gui.level_text(0) == "8 mA (1.06 V peak to peak into 50 Ω)"
+    assert gui.level_text(3) == "32 mA (2.10 V peak to peak into 50 Ω)"
+    assert gui.level_text(None) == "?"
+
+
+#
+# Planning a change
+#
+
+def current_config():
+    g = GPSDO()
+    g.update(out1 = True, out2 = True, level = 0, skew = 0, bw = 15, **GPSDO.solve(10000000, 25000000))
+    return { k: getattr(g, k) for k in lbgpsdo.CONFIG_KEYS }, ( Fraction(10000000), Fraction(25000000) )
+
+
+def test_level_and_output_change_keeps_the_pll():
+    current, fout = current_config()
+    new, changes, freq = gui.plan_change(current, fout, dict(out1 = True, out2 = False, f1 = fout[0], f2 = fout[1], level = 3))
+    assert { k for k, _, _ in changes } == { 'out2', 'level' }
+    assert not gui.changes_pll(changes)
+    lines = gui.describe_changes(changes, { 'fout1': fout[0], 'fout2': fout[1] }, freq)
+    assert lines == [ "Output 2: switch off",
+                      "Drive level (both outputs): 8 mA (1.06 V peak to peak into 50 Ω) to 32 mA (2.10 V peak to peak into 50 Ω)" ]
+
+
+def test_frequency_change_solves_and_warns():
+    current, fout = current_config()
+    new, changes, freq = gui.plan_change(current, fout, dict(out1 = True, out2 = True, f1 = 10000000, f2 = 27000000, level = 0))
+    assert freq['fout1'] == 10000000 and freq['fout2'] == 27000000
+    assert gui.changes_pll(changes)
+    lines = gui.describe_changes(changes, { 'fout1': fout[0], 'fout2': fout[1] }, freq)
+    assert lines[0] == "Output 2 frequency: 25 MHz to 27 MHz"
+    assert lines[-1].startswith("PLL settings: ")
+
+
+def test_no_change_gives_no_changes():
+    current, fout = current_config()
+    _, changes, _ = gui.plan_change(current, fout, dict(out1 = True, out2 = True, f1 = fout[0], f2 = fout[1], level = 0))
+    assert changes == []
+
+
+def test_impossible_pair_is_refused():
+    current, fout = current_config()
+    with pytest.raises(GPSDOConfigurationException):
+        gui.plan_change(current, fout, dict(out1 = True, out2 = True, f1 = 10000000, f2 = 28800000, level = 0))
+
+
+def test_mini_ignores_output_2():
+    current, fout = current_config()
+    new, changes, freq = gui.plan_change(current, fout, dict(out1 = True, out2 = False, f1 = 27000000, f2 = None, level = 0),
+                                         single_output = True)
+    assert new['out2'] is True
+    assert freq['fout1'] == 27000000
+    assert all(not line.startswith("Output 2") for line in gui.describe_changes(changes, {}, freq, single_output = True))
+
+
+#
+# Receiver view and verdict
+#
+
+def pvt_payload(lat, lon, fix = 3):
+    head = struct.pack("<IHBBBBBBIiBBBBiiiiII", 1000, 2026, 12, 20, 12, 0, 0, 0x07, 30, 0,
+                       fix, 0x01 if fix else 0, 0, 8, int(lon * 1e7), int(lat * 1e7), 512345, 498765, 2500, 4000)
+    p = bytearray(92)
+    p[0:48] = head
+    return bytes(p)
+
+
+def poll_result(messages, ubx = True):
+    latest = { m['type']: m for m in messages }
+    return { 'messages': latest, 'summary': UBXParser.summary(latest),
+             'stats': { 'reports': 10, 'ubx_reports': 5 if ubx else 0 },
+             'status': { 'loss_count': 1, 'sat_lock': False, 'pll_lock': True } }
+
+
+def test_receiver_view_never_shows_the_position():
+    pvt = UBXParser.decode(0x01, 0x07, pvt_payload(47.376887, 8.541694))
+    view = gui.receiver_view(poll_result([ pvt ]))
+    text = json.dumps(view)
+    for secret in ( "47.37", "8.54", "512.3", "498.7" ):
+        assert secret not in text
+    assert view['fix_ok'] is True
+    assert ( "Fix", "3D fix, valid" ) in view['rows']
+    assert ( "UTC", "2026-12-20 12:00:00" ) in view['rows']
+
+
+def test_receiver_view_without_answer():
+    view = gui.receiver_view(poll_result([], ubx = False))
+    assert view['answered'] is False and view['fix_ok'] is None
+
+
+def test_receiver_view_from_simulated_clock(sim):
+    h = sim("ublox7")
+    s = session(h)
+    try:
+        r = s.read_receiver(duration = 0.6)
+    finally:
+        s.close()
+    rows = dict(r['view']['rows'])
+    assert r['view']['fix_ok'] is True
+    assert rows['Satellites'].startswith("9 used of 12 tracked")
+    assert rows['Antenna'] == "OK, power on"
+    assert rows['Receiver'] == "software 1.00 (59842), hardware 00040007"
+    assert rows['Accuracy'] == "time ±25 ns, frequency ±0.31 ppb (receiver's estimate)"
+
+
+def test_session_identity_shows_vendor_firmware_number(sim):
+    h = sim("ublox7")
+    s = session(h)
+    try:
+        assert s.identity['firmware'] == "1.17" and s.identity['bcd'] == "0x0117"
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("status, fix, level", [
+    ( None, None, "unknown" ),
+    ( dict(sat_lock = True, pll_lock = False), True, "bad" ),
+    ( dict(sat_lock = False, pll_lock = True), True, "good" ),
+    ( dict(sat_lock = True, pll_lock = True), False, "warn" ),
+    ( dict(sat_lock = True, pll_lock = True), None, "good" ),
+    ( dict(sat_lock = False, pll_lock = True), None, "warn" ),
+])
+def test_verdict(status, fix, level):
+    receiver = None if fix is None else { 'fix_ok': fix }
+    assert gui.verdict(status, receiver)[0] == level
+
+
+def test_verdict_explains_a_wrong_gps_flag():
+    _, _, note = gui.verdict(dict(sat_lock = False, pll_lock = True), { 'fix_ok': True })
+    assert note == gui.FLAG_NOTE
+    assert gui.verdict(dict(sat_lock = True, pll_lock = True), { 'fix_ok': True })[2] == ""
+
+
+#
+# Sessions on the simulated clock
+#
+
+def test_write_backs_up_writes_and_reads_back(sim, backups):
+    h = sim()
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        new, changes, _ = gui.plan_change(snap['config'], ( snap['freq']['fout1'], snap['freq']['fout2'] ),
+                                          dict(out1 = True, out2 = True, f1 = 10000000, f2 = 27000000, level = 2))
+        path = s.write(snap['config'], new)
+        after = s.snapshot()
+    finally:
+        s.close()
+    assert after['freq']['fout2'] == 27000000 and after['config']['level'] == 2
+    with open(path) as f:
+        saved = json.load(f)
+    assert lbgpsdo.config_from_json(saved) == snap['config']
+    assert saved['meta']['serial'] == "SIM00001"
+    assert saved['meta']['fout2'] == { 'value': 25000000.0, 'exact': "25000000/1" }
+    assert os.path.dirname(path) == str(backups)
+
+
+def test_level_change_sends_no_pll_command(sim, backups):
+    h = sim()
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        new, _, _ = gui.plan_change(snap['config'], ( snap['freq']['fout1'], snap['freq']['fout2'] ),
+                                    dict(out1 = True, out2 = True, f1 = snap['freq']['fout1'], f2 = snap['freq']['fout2'], level = 3))
+        sent = len(h.clocks[0].commands)
+        s.write(snap['config'], new)
+    finally:
+        s.close()
+    assert [ c[1] for c in h.clocks[0].commands[sent:] ] == [ 3 ]
+
+
+def test_write_refuses_when_the_clock_changed_meanwhile(sim, backups):
+    h = sim()
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        h.clocks[0].state[1] = 2            # someone else changed the level
+        new = dict(snap['config'], level = 3)
+        sent = len(h.clocks[0].commands)
+        with pytest.raises(gui.WriteCheckError):
+            s.write(snap['config'], new)
+    finally:
+        s.close()
+    assert h.clocks[0].commands[sent:] == []
+    assert not backups.exists()
+
+
+def test_write_reports_a_read_back_mismatch(sim, backups, monkeypatch):
+    h = sim()
+    clock = h.clocks[0]
+    original = clock.send_feature_report
+
+    def lossy(data):
+        result = original(data)
+        if data[1] == 3:
+            clock.state[1] = 0              # the clock ignores the level
+        return result
+
+    monkeypatch.setattr(clock, "send_feature_report", lossy)
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        with pytest.raises(gui.WriteCheckError) as e:
+            s.write(snap['config'], dict(snap['config'], level = 3))
+    finally:
+        s.close()
+    assert "level expected 3, clock has 0" in str(e.value)
+    assert str(backups) in str(e.value)
+
+
+def test_backup_names_are_unique(sim, backups):
+    h = sim()
+    s = session(h)
+    try:
+        config = s.snapshot()['config']
+        paths = { gui.write_backup(s.device, config) for _ in range(3) }
+    finally:
+        s.close()
+    assert len(paths) == 3
+
+
+def test_restore_file_and_preset(sim, backups, tmp_path):
+    h = sim()
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        saved = s.save_backup(str(tmp_path / "saved.json"))
+    finally:
+        s.close()
+    data, meta = gui.load_settings_file(saved)
+    assert meta['serial'] == "SIM00001"
+    new, changes, _ = gui.plan_config(snap['config'], gui.config_with(snap['config'], data))
+    assert changes == []
+
+    preset = tmp_path / "preset.json"
+    preset.write_text(json.dumps({ 'f1': 27000000, 'description': "27 MHz" }))
+    data, meta = gui.load_settings_file(str(preset))
+    new, changes, freq = gui.plan_config(snap['config'], gui.config_with(snap['config'], data))
+    assert freq['fout1'] == 27000000 and freq['fout2'] == 27000000
+
+
+@pytest.mark.parametrize("content", [ "not json", "[1, 2]", "{\"meta\": {}}", "{\"level\": true}" ])
+def test_bad_settings_files_are_refused(tmp_path, content):
+    path = tmp_path / "bad.json"
+    path.write_text(content)
+    with pytest.raises(GPSDOConfigurationException):
+        gui.load_settings_file(str(path))
+
+
+#
+# Simulated clock
+#
+
+def test_simulated_clock_relocks_after_a_pll_change(sim, monkeypatch):
+    h = sim()
+    clock = h.clocks[0]
+    assert clock._status() & 0x02 == 0
+    d = lbgpsdo.GPSDODevice(clock.dinfo())
+    try:
+        d.read_config()
+        d.compute(10000000, 27000000)
+        d.write()
+    finally:
+        d.close()
+    assert clock._status() & 0x02
+    monkeypatch.setattr(lbgpsdo_sim, "time", type("T", (), { 'monotonic': staticmethod(lambda: clock.pll_locked_at + 1), 'sleep': staticmethod(lambda s: None) }))
+    assert clock._status() & 0x02 == 0
+
+
+def test_simulate_environment_variable(monkeypatch):
+    monkeypatch.setattr(lbgpsdo, "hid", None)
+    monkeypatch.setenv("LBGPSDO_SIMULATE", "ublox7,mini")
+    devices = list(lbgpsdo.GPSDODevice.enumerate())
+    assert [ ( d['serial_number'], d['product_id'] ) for d in devices ] == [ ( "SIM00001", 0x2210 ), ( "SIM00002", 0x2211 ) ]
+    assert lbgpsdo.doctor()[1]['detail'].startswith("simulated clocks")
+
+
+def test_unknown_simulation_is_refused():
+    with pytest.raises(ValueError):
+        lbgpsdo_sim.SimulatedHid.from_spec("rubidium")
+
+
+def test_cli_against_simulated_clock(monkeypatch, capsys, backups, tmp_path):
+    monkeypatch.setattr(lbgpsdo, "hid", None)
+    monkeypatch.setenv("LBGPSDO_SIMULATE", "1")
+    assert lbgpsdo.main([ "compute", "-I", "-O", "--f1", "10e6", "--f2", "27e6", "--level", "16", "--json" ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out['written'] and out['verified'] and out['config']['level_ma'] == 16
+
+
+#
+# Window
+#
+
+def _have_display():
+    if gui.tk is None:
+        return False
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _have_display(), reason = "needs tkinter and a display")
+def test_window_smoke_test():
+    result = subprocess.run([ sys.executable, os.path.join(ROOT, "lbgpsdo_gui.py"), "--smoke-test" ],
+                            capture_output = True, text = True, timeout = 120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "smoke test passed" in result.stdout
+
+
+def test_gui_help_without_display():
+    result = subprocess.run([ sys.executable, os.path.join(ROOT, "lbgpsdo_gui.py"), "--help" ],
+                            capture_output = True, text = True, timeout = 60)
+    assert result.returncode == 0 and "--simulate" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("xvfb-run") is None or gui.tk is None, reason = "needs xvfb-run and tkinter")
+def test_window_smoke_test_under_xvfb():
+    if os.environ.get("DISPLAY"):
+        pytest.skip("covered by test_window_smoke_test")
+    result = subprocess.run([ "xvfb-run", "-a", sys.executable, os.path.join(ROOT, "lbgpsdo_gui.py"), "--smoke-test" ],
+                            capture_output = True, text = True, timeout = 120)
+    assert result.returncode == 0, result.stdout + result.stderr

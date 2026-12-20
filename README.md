@@ -1,9 +1,9 @@
 Leo Bodnar GPSDO Configuration Utility
 ======================================
 
-This project provides a set of command line utilities and a Python API to
-calculate, analyze, retrieve and update the configuration of Leo Bodnar GPSDO
-devices. The provided tools support the following devices:
+This project provides a desktop app, a set of command line utilities and a
+Python API to calculate, analyze, retrieve and update the configuration of Leo
+Bodnar GPSDO devices. The provided tools support the following devices:
 
 | Tool         | USB ID      | Device                                                          |
 |--------------|-------------|-----------------------------------------------------------------|
@@ -20,6 +20,31 @@ Clock", part number LBE-1418; it has been replaced by the LBE-1421. Run
 The vendor firmware is closed source. Firmware updates need the vendor's
 Windows tool Firmware Doctor; this project only configures the device.
 
+Desktop app
+-----------
+
+`lbgpsdo-gui` shows the clock's PLL lock next to the GPS receiver's own fix
+and changes output frequencies, output on/off and the drive level. Every
+change is reviewed first, the current settings are backed up, and the clock is
+read back afterwards. Clock > Run the self-test checks the clock without
+changing anything (see [Self-test](#self-test)). It supports the `1dd2:2210`
+and `1dd2:2211` clocks.
+
+![The desktop app with a simulated clock](assets/screenshot.png)
+
+Download it for your system from the
+[latest release](https://github.com/fantuz/lbgpsdo/releases/latest); each
+archive also holds the standalone command line tools `lbgpsdo` and `lbe142x`
+and needs no Python installation:
+
+| Windows | macOS | Linux |
+|---------|-------|-------|
+| [x64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-windows-x86_64.zip) · [Arm64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-windows-arm64.zip) | [Apple silicon](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-macos-arm64.zip) · [Intel](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-macos-x86_64.zip) | [x64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-linux-x86_64.tar.gz) · [Arm64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-linux-arm64.tar.gz) |
+
+The builds are not signed. The [desktop app guide](docs/desktop.md) explains
+the first start on each system, what the window shows, how changes are made
+safe, and how to try it with a simulated clock (*Clock > Simulated clock*).
+
 Installation
 ------------
 
@@ -35,7 +60,8 @@ commands (`analyze`, `compute`, `pll`) and the Python API for frequency
 planning work without it.
 
 You can run the scripts straight from a checkout, or install the package
-with pip, which also puts an `lbgpsdo` command on your `PATH`:
+with pip, which also puts the `lbgpsdo`, `lbe142x` and `lbgpsdo-gui` commands
+on your `PATH`:
 
 ```
 $ pip install git+https://github.com/fantuz/lbgpsdo
@@ -48,6 +74,20 @@ virtual python environment.
 $ virtualenv DIRECTORY
 $ source DIRECTORY/bin/activate
 $ pip install -r requirements.txt
+```
+
+The desktop app (`lbgpsdo_gui.py`, `lbgpsdo-gui`) also needs tkinter, which
+Debian and Ubuntu ship as `python3-tk`.
+
+Every command and the desktop app can run against a simulated clock instead
+of hardware: set the environment variable `LBGPSDO_SIMULATE` to `normal`,
+`ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix` or
+`mini`, or a comma separated list of them. Settings written to a simulated
+clock live in memory only.
+
+```
+$ LBGPSDO_SIMULATE=ublox7 ./lbgpsdo.py status
+SIM00001  sim:0: SAT unlocked  PLL locked    Loss: 1
 ```
 
 Setup
@@ -73,15 +113,21 @@ the changes to be applied.
 The `doctor` command checks the whole chain and says what is missing: the
 hidapi library, the udev rule, the permissions of each device node, and
 whether each device answers and is locked. It exits with code 1 if a check
-failed.
+failed. With `--receiver` it also asks each clock's GPS receiver for its own
+fix (see [Showing status](#showing-status)).
 
 ```
-$ ./lbgpsdo.py doctor
+$ ./lbgpsdo.py doctor --receiver
 [OK  ] python                       Python 3.12.3
 [OK  ] hidapi                       python 'hid' package and hidapi library loaded
 [OK  ] udev rule                    found /etc/udev/rules.d/99-lbgpsdo.rules
-[OK  ] device G42610 (/dev/hidraw0) GPS Reference Clock (dual output, LBE-1418 family), firmware 1.18, GPS locked, PLL locked, loss count 1, output 1 10000000 Hz, output 2 25000000 Hz
+[OK  ] device G42610 (/dev/hidraw0) GPS Reference Clock (dual output, LBE-1418 family), firmware 1.17, GPS flag locked, PLL locked, loss count 1, output 1 10000000 Hz, output 2 25000000 Hz
+[OK  ] receiver G42610              3D fix (valid), 9 of 12 satellites used, best 41 dB-Hz, antenna OK, time +-25 ns, frequency +-0.31 ppb
 ```
+
+The firmware version is the USB release number read as binary coded decimal,
+as `lsusb` shows it and the vendor numbers it: `bcdDevice` 0x0117 is
+firmware 1.17. Versions before 0.4.0 printed it as 1.23.
 
 If a device can't be opened because of missing permissions, every command
 says so and points to the udev rule.
@@ -95,13 +141,13 @@ without specifying a subcommand to get a list of the available commands.
 ```
 $ ./lbgpsdo.py --help
 usage: lbgpsdo.py [-h] [--version]
-                  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,pll,p} ...
+                  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,selftest,pll,p} ...
 
 Configuration utility for Leo Bodnar GPS Reference Clocks (dual output
 LBE-1418 family and Mini).
 
 positional arguments:
-  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,pll,p}
+  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,selftest,pll,p}
     list (l)            List devices
     status (s)          Show lock status of a device
     detail (d)          Show details of a device
@@ -117,6 +163,9 @@ positional arguments:
     monitor (M)         Log lock status over time, optionally as Prometheus
                         metrics
     doctor              Check hidapi, udev rule, permissions and devices
+    selftest            Read-only check of a clock: transfers, settings, PLL,
+                        receiver, antenna, fix and the receiver's time and
+                        frequency accuracy
     pll (p)             Show PLL diagram
 
 options:
@@ -157,7 +206,7 @@ Product:      LBE-1421 GPSDO Locked Clock Source
 Model:        LBE-1421
 Manufacturer: Leo Bodnar Electronics
 S/N:          0C7BB80E7123
-Firmware:     1.9
+Firmware:     1.09
 
 Device status
 -------------
@@ -295,8 +344,66 @@ satellite and PLL lock, `3` if one has not, `1` if no device was found.
 $ ./lbgpsdo.py status --check || echo "GPSDO not locked"
 ```
 
+`--receiver` (`-r`) also asks the GPS receiver for its own fix, satellites,
+antenna status and clock accuracy, the way `gps --poll` does, but without the
+position. Both values are shown: the clock's flag and the receiver's fix.
+`--check` then counts a clock as locked when its PLL is locked and the
+receiver has a valid fix; if the receiver does not answer, the clock's flag
+decides as before. Use it on clocks whose GPS flag is wrong.
+
+```
+$ ./lbgpsdo.py status --receiver --check
+G42610    /dev/hidraw0: SAT unlocked  PLL locked    Loss: 1
+          receiver: 3D fix (valid), 9 of 12 satellites used, best 41 dB-Hz, antenna OK, time +-25 ns, frequency +-0.31 ppb
+          note: the clock's GPS flag disagrees with its receiver; going by the receiver (the flag is wrong on some clocks, see README)
+          LOCKED
+```
+
+With `--json` each device gets a `receiver` object, and its `status` gets
+`gps_from` (`receiver` or `clock flag`) and `flag_disagrees`. The receiver's
+time and frequency accuracy (`time_acc_ns`, `freq_acc_ppb`) are its own
+estimates from UBX NAV-PVT and NAV-CLOCK, given only while it has a fix.
+
 If the device sends no status report within two seconds, the command fails
 with a timeout error instead of waiting forever.
+
+#### Self-test
+
+`selftest` checks a clock without changing anything. It reads ten status
+reports, reads the settings twice and compares them, checks the frequency
+plan, saves a backup to a temporary file and reads it back, and asks the
+receiver for its version, antenna status, fix, satellites and the accuracy of
+its own clock. It sends nothing but status reads and receiver queries without
+payload, so it is safe on a clock that feeds other equipment.
+
+```
+$ ./lbgpsdo.py selftest
+Self-test of G42610 (/dev/hidraw0), nothing is written to the clock
+[OK  ] device              GPS Reference Clock (dual output, LBE-1418 family) (1dd2:2210), serial G42610, firmware 1.17
+[OK  ] status reports      10 reports in 0.50 s, loss count 1
+[OK  ] PLL lock            locked in all 10 reports
+[OK  ] settings            read twice, both reads agree
+[OK  ] frequency plan      output 1 10000000 Hz, output 2 25000000 Hz, drive 32 mA
+[OK  ] backup              saved to a temporary file and read back unchanged
+[OK  ] receiver            u-blox, software 1.00 (59842), hardware 00040007
+[OK  ] antenna             OK, power on, jamming indicator ok, noise 82, gain 41.5 %
+[OK  ] fix                 3D fix, valid
+[OK  ] satellites          9 of 12 used, 31.1 dB-Hz on average for the used ones, best 41 dB-Hz
+[OK  ] reference accuracy  receiver's own estimate: time +-25 ns, frequency +-0.31 ppb, +-0.0031 Hz at 10000000 Hz. The outputs follow the receiver through the PLL; their real error is best measured against another reference
+[WARN] GPS flag            the clock reports GPS unlocked, its receiver has a fix. Known fault of some clocks (LBE-1418 with u-blox 7, firmware 1.17); judge lock by the receiver and the PLL
+[OK  ] lock                locked: PLL locked and GPS by the receiver
+PASSED: 0 failed, 1 warnings
+```
+
+The exit code is 1 if a check failed (PLL unlocked, settings that read back
+differently, an antenna short or open), else 0; with `--strict` it is 3 if a
+check warned. `--json` gives every check with its measured values.
+
+The reference accuracy is the receiver's estimate of its own time and
+frequency error. The PLL is steered by the receiver, so this is a lower bound
+for the outputs: to calibrate a radio against the clock, compare the output
+with another reference, for example a broadcast transmitter, as in
+[SAT unlocked although the receiver has a fix](#sat-unlocked-although-the-receiver-has-a-fix).
 
 #### Showing configuration
 
@@ -314,7 +421,7 @@ Product:      GPS Reference Clock
 Model:        GPS Reference Clock (dual output, LBE-1418 family)
 Manufacturer: Leo Bodnar
 S/N:          G42610
-Firmware:     1.18
+Firmware:     1.17
 
 Device status
 -------------
@@ -481,7 +588,7 @@ $ ./lbgpsdo.py status --json
     "product": "GPS Reference Clock",
     "manufacturer": "Leo Bodnar",
     "serial": "G42610",
-    "firmware": "1.18",
+    "firmware": "1.17",
     "status": {
       "loss_count": 1,
       "sat_lock": false,
@@ -612,9 +719,44 @@ $ ./lbgpsdo.py gps --follow --json
 $ ./lbgpsdo.py gps --poll
 ```
 
-`--poll` asks the receiver once for its version, antenna status, fix and
-satellites, and changes no setting. Use it when the clock reports no GPS lock.
-The output contains your position.
+`--poll` asks the receiver once for its version, antenna status, fix,
+satellites and clock accuracy, and changes no setting. Use it when the clock
+reports no GPS lock. The output contains your position; `status --receiver`
+and `selftest` show the same receiver state without it.
+
+`--survey S` asks the receiver every `--interval` seconds (default 10) for S
+seconds and summarises: how often it had a fix and lost it, satellites used
+and tracked, signal levels, antenna and jamming status, and its time and
+frequency accuracy. It also averages the signal level per sky sector (eight
+compass directions and three elevation bands) and points out directions that
+are 6 dB or more weaker than the rest, which usually means something blocks
+the antenna's view there. `--csv FILE` writes every sample to a file. A survey
+is read-only and never records the position; Ctrl-C ends it early with a
+summary of the samples so far. Don't let other programs read the clock during
+a survey (`sdrbox gpsdo status`, for example): they can take a receiver answer
+away, which the sample then marks as "no fix answer" or "no satellite answer".
+
+```
+$ ./lbgpsdo.py gps --survey 600 --csv antenna-roof.csv
+Surveying G42610 for 600 s, a sample every 10 s (Ctrl-C ends early). Read-only, the position is not recorded.
+    0.0 s  3D       9/12 sats  31.1 dB-Hz  tAcc 25 ns  fAcc 0.31 ppb  PLL locked  LOCKED
+   10.0 s  3D       9/12 sats  31.4 dB-Hz  tAcc 24 ns  fAcc 0.3 ppb  PLL locked  LOCKED
+...
+Survey: 61 samples over 600.0 s, receiver answered 61
+  fix 100.0 % of the time (3D 100.0 %), lost 0 times; locked 100.0 %, PLL 100.0 %, clock's GPS flag 0.0 %
+  satellites used    min / mean / max  7 / 8.8 / 10 (tracked 11 / 12.1 / 13)
+  signal, used ones  min / mean / max  29.8 / 31.2 / 32.9 dB-Hz, best 43 dB-Hz
+  time accuracy      min / median / max  19 / 25 / 41 ns
+  frequency accuracy min / median / max  0.22 / 0.31 / 0.55 ppb
+  antenna            OK 61
+  sky, mean C/N0     N 38  NE 36  E 33  SE 34  S 35  SW 31  W 22  NW 30
+  by elevation       low 24  middle 33  high 38
+  note: The clock's own GPS flag said unlocked all the time while the receiver had a fix (known fault of some clocks, see README).
+  note: Signals from W are 6 dB or more below the average: something may block the view there.
+```
+
+Run a survey per antenna position to compare them; `--json` gives all samples
+and the summary for further processing.
 
 The Mini only streams GPS data after a vendor command sequence, which
 `--enable-stream` sends; `--version` requests the receiver version. These
@@ -637,8 +779,13 @@ still steered by GPS:
 * An Airspy R2 running from the output measured 0.000 ± 0.002 ppm against a
   DAB+ transmitter.
 
-On such a clock, check `PLL locked` in `status` and the fix in `gps --poll`.
-`status --check` returns 3 there, even when the output is good.
+On such a clock, use `status --receiver --check`, `monitor --receiver` and
+`doctor --receiver`: they show the clock's flag and the receiver's fix side by
+side and judge the lock by the PLL and the fix. Plain `status --check` returns
+3 there, even when the output is good. `selftest` flags the case as a warning.
+On the clock described here, `status --receiver --check` returns 0, and a two
+minute `gps --survey` showed a 3D fix in every sample with 8 to 10 satellites
+used, while the clock's flag said unlocked in every sample.
 
 After the cold start, the PLL stayed unlocked for almost 20 minutes although the
 fix had come back. Unplugging the clock and plugging it in again, with the antenna
@@ -726,10 +873,21 @@ line, and `--count N` stops after N samples with exit code 0 if every device
 is locked (3 otherwise). For Prometheus, `--listen 127.0.0.1:9478` serves
 `/metrics` over HTTP and `--prometheus-file FILE` writes the same metrics
 for the node_exporter textfile collector. The metrics are `lbgpsdo_up`,
-`lbgpsdo_info`, `lbgpsdo_sat_locked`, `lbgpsdo_pll_locked`, `lbgpsdo_locked`,
+`lbgpsdo_info`, `lbgpsdo_sat_locked` (the clock's own GPS flag),
+`lbgpsdo_pll_locked`, `lbgpsdo_locked`,
 `lbgpsdo_loss_count`, `lbgpsdo_output_enabled`, `lbgpsdo_output_frequency_hz`,
 `lbgpsdo_lock_lost_total` and `lbgpsdo_last_sample_timestamp_seconds`, each
 labelled with the serial number.
+
+`--receiver` also asks each receiver for its fix on every sample, judges the
+lock by the PLL and that fix (see [Showing status](#showing-status)), reports
+"receiver fix lost/regained" and antenna changes as events, and adds the
+metrics `lbgpsdo_receiver_answered`, `lbgpsdo_receiver_fix`,
+`lbgpsdo_receiver_satellites_used`, `lbgpsdo_receiver_satellites_tracked`,
+`lbgpsdo_receiver_cno_mean_dbhz`, `lbgpsdo_receiver_antenna_ok`,
+`lbgpsdo_receiver_time_accuracy_seconds` and
+`lbgpsdo_receiver_frequency_accuracy_ppb`. A receiver query takes up to a few
+seconds, so keep `--interval` at 10 seconds or more.
 
 `contrib/lbgpsdo-monitor.service` runs the monitor as a systemd service, with
 lock changes in the journal and metrics on `127.0.0.1:9478`.
@@ -757,6 +915,14 @@ with lbgpsdo.GPSDODevice.open() as d:
     d.compute(10e6, 25e6)
     d.write()
     assert not d.verify()
+
+# Receiver fix without the position, lock judged by PLL and fix, read-only checks.
+with lbgpsdo.GPSDODevice.open() as d:
+    rec = d.read_receiver()
+    print(rec['fix_ok'], rec.get('freq_acc_ppb'))
+    print(lbgpsdo.lock_state(d.read_status(), rec)['locked'])
+    checks = lbgpsdo.selftest(d)
+    result = lbgpsdo.survey(d, 60, interval = 10)
 ```
 
 Device errors raise `GPSDODeviceError` (`GPSDONotFound` when no device or more
@@ -798,8 +964,9 @@ in the diagnostic output.
 
 ### Hardware testing status
 
-The tests in `tests/` run without hardware against an emulated device
-(`python -m pytest tests`). The commands that existed before this fork
+The tests in `tests/` run without hardware against an emulated device and the
+simulated clock of `lbgpsdo_sim.py` (`python -m pytest tests`; the window test
+needs a display, use `xvfb-run -a` on a headless Linux). The commands that existed before this fork
 (`list`, `status`, `detail`, `modify`, `backup`, `restore`, `identify`,
 `analyze`) were developed by the upstream author against real devices; this
 fork changes their error handling and adds options. On a real LBE-1418 with a
@@ -808,10 +975,19 @@ u-blox 7 (Debian 13, Debian's `python3-hid`), `list`, `status`, `detail`,
 `modify --level` with its read-back check have been run. Not yet tried on hardware:
 `restore`, `identify`, frequency changes with `modify`, `compute` and
 `preset apply`, which write through the same code path, and
-`gps --enable-stream`.
+`gps --enable-stream`. New in 0.4.0 and run on that LBE-1418 too: `selftest`,
+`status --receiver --check`, `doctor --receiver`, `monitor --receiver`,
+`gps --survey` and `lbe142x.py list` with `python3-hid`; the clock's settings
+were the same before and after.
+
+Desktop app: built and smoke tested by CI on Windows, macOS and Linux (x64 and
+Arm64) against the simulated clock. It uses the code paths of `status`,
+`gps --poll`, `backup`, `restore` and `modify` listed above, but has not been
+run against a real clock yet.
 
 `lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
-them on a real LBE-1421. The LBE-1420 and LBE-1423 support, the read-back
+them on a real LBE-1421. Since 0.4.0 it also works with Debian's
+`python3-hid`, through the same adapter as `lbgpsdo.py`. The LBE-1420 and LBE-1423 support, the read-back
 check and `monitor` follow the lbe-142x project's protocol notes and are
 untested on hardware with this tool.
 

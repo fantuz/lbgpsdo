@@ -28,7 +28,7 @@ import sys
 import time
 
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
@@ -39,6 +39,13 @@ hid = None
 def _hid():
     global hid
     if hid is None:
+        import os
+        if os.environ.get("LBGPSDO_SIMULATE"):
+            # Simulated clocks for trying and testing without hardware,
+            # see lbgpsdo_sim.py.
+            import lbgpsdo_sim
+            hid = lbgpsdo_sim.SimulatedHid.from_spec(os.environ["LBGPSDO_SIMULATE"])
+            return hid
         try:
             import hid as _hidmodule
         except ImportError as e:
@@ -167,6 +174,20 @@ class GPSDOConfigurationException(Exception):
             result += "%-7s %s\n" % ( attr + ":", msg )
         return result
 
+
+
+def firmware_version(release):
+    """
+    Firmware version from the USB release number (bcdDevice).
+
+    The field is binary coded decimal, as the USB specification defines it
+    and `lsusb` shows it: 0x0117 is version 1.17, the number the vendor
+    uses. Values that are not valid BCD are shown as two decimal numbers.
+    """
+
+    if all(c in "0123456789" for c in "%04x" % release):
+        return "%x.%02x" % ( release >> 8, release & 0xff )
+    return "%d.%d" % ( release >> 8, release & 0xff )
 
 
 def _to_fraction(value, name = 'value'):
@@ -1316,6 +1337,136 @@ class UBXParser(object):
 
 
 
+#
+# Receiver state without the position
+#
+
+# NAV-PVT and NAV-CLOCK report accuracies of 2^32 - 1 while there is no fix.
+_UNKNOWN_ACC = 0xffffffff
+
+
+def receiver_report(result):
+    """
+    Condense the answer of `GPSDODevice.poll_gps_state()` into the
+    receiver's fix, satellites, signal, antenna and clock accuracy.
+
+    The position (latitude, longitude, height) and its accuracy are left
+    out on purpose, so the report can be logged, monitored and shared.
+
+    `fix_ok` is None if the receiver gave no fix information at all, so a
+    caller can tell "no fix" from "no answer".
+
+    Clock accuracy: `time_acc_ns` is the receiver's estimate of its time
+    error, `freq_acc_ppb` that of its frequency error in parts per billion
+    (NAV-CLOCK fAcc, ps/s). Both describe the receiver's own clock, the
+    reference the clock's PLL is steered from; they are given only while
+    the receiver has a fix.
+
+    :returns: Receiver report
+    :rtype: dict
+    """
+
+    stats = result.get('stats') or {}
+    summary = result.get('summary') or {}
+    messages = result.get('messages') or {}
+    report = { 'answered': bool(stats.get('ubx_reports')), 'fix': None, 'fix_ok': None }
+
+    pvt = messages.get("NAV-PVT")
+    if pvt:
+        report['fix'] = pvt['fix']
+        report['fix_ok'] = bool(pvt['fix_ok'])
+        report['num_sv'] = pvt['num_sv']
+        report['pdop'] = pvt['pdop']
+        if pvt.get('utc_valid'):
+            report['utc'] = pvt['utc']
+    sats = summary.get('satellites')
+    if sats:
+        report['satellites'] = sats
+    hw = messages.get("MON-HW")
+    if hw:
+        report['antenna'] = { k: hw[k] for k in ( 'antenna', 'antenna_power', 'jamming', 'noise', 'agc_percent' ) }
+    clock = messages.get("NAV-CLOCK")
+    fixed = report['fix_ok']
+    if fixed and pvt and pvt['time_acc_ns'] != _UNKNOWN_ACC:
+        report['time_acc_ns'] = pvt['time_acc_ns']
+    if fixed and clock:
+        if clock['time_acc_ns'] != _UNKNOWN_ACC:
+            report['time_acc_ns'] = clock['time_acc_ns']
+        if clock['freq_acc_psps'] != _UNKNOWN_ACC:
+            report['freq_acc_ppb'] = round(clock['freq_acc_psps'] / 1000, 4)
+    ver = summary.get('receiver')
+    if ver:
+        report['receiver'] = ver
+    return report
+
+
+def receiver_text(report):
+    """
+    One line describing a receiver report, e.g. "3D fix (valid), 9 of 12
+    satellites used, best 41 dB-Hz, antenna OK, time +-25 ns, frequency
+    +-0.31 ppb".
+    """
+
+    if not report or not report.get('answered'):
+        return "no answer (this clock may not pass receiver queries through)"
+    parts = []
+    if report.get('fix') is not None:
+        parts.append("no fix" if report['fix'] == "no fix" else
+                     "%s fix%s" % ( report['fix'], " (valid)" if report.get('fix_ok') else " (not valid)" ))
+    sats = report.get('satellites')
+    if sats:
+        text = "%d of %d satellites used" % ( sats['used'], sats['tracked'] )
+        if sats.get('cno_max') is not None:
+            text += ", best %d dB-Hz" % sats['cno_max']
+        parts.append(text)
+    ant = report.get('antenna')
+    if ant:
+        text = "antenna %s" % ant['antenna']
+        if ant['jamming'] not in ( "ok", "unknown" ):
+            text += ", jamming %s" % ant['jamming']
+        parts.append(text)
+    if report.get('time_acc_ns') is not None:
+        parts.append("time +-%d ns" % report['time_acc_ns'])
+    if report.get('freq_acc_ppb') is not None:
+        parts.append("frequency +-%s ppb" % _short_number(report['freq_acc_ppb']))
+    return ", ".join(parts) or "answered, without fix or satellite data"
+
+
+def _short_number(value):
+    return ( "%.3g" % value ) if value < 100 else ( "%.0f" % value )
+
+
+def lock_state(status, receiver = None):
+    """
+    Decide whether a clock is locked from its status report and, if given,
+    a receiver report (`receiver_report()`).
+
+    The PLL lock always comes from the clock. The GPS side comes from the
+    receiver's own fix when the receiver answered with one, else from the
+    clock's GPS flag. The flag is wrong on some clocks (an LBE-1418 with a
+    u-blox 7 and firmware 0x0117 reports "unlocked" while its receiver has
+    a fix and the outputs are steered).
+
+    :returns: { 'locked': bool, 'gps_from': "receiver" | "clock flag",
+                'flag_disagrees': bool }
+    :rtype: dict
+    """
+
+    fix = receiver.get('fix_ok') if receiver else None
+    gps = status['sat_lock'] if fix is None else fix
+    return \
+    {
+        'locked':         bool(status['pll_lock'] and gps),
+        'gps_from':       "clock flag" if fix is None else "receiver",
+        'flag_disagrees': fix is not None and bool(fix) != bool(status['sat_lock']),
+    }
+
+
+FLAG_DISAGREES_TEXT = ("the clock's GPS flag disagrees with its receiver; going by the receiver "
+                       "(the flag is wrong on some clocks, see README)")
+
+
+
 class GPSDODevice(GPSDO):
     """
     GPSDO device bound to an USB device.
@@ -1450,6 +1601,7 @@ class GPSDODevice(GPSDO):
         self.serial        =  dinfo['serial_number']
         self.version_major = (dinfo['release_number'] & 0xff00) >> 8
         self.version_minor =  dinfo['release_number'] & 0x00ff
+        self.firmware      =  firmware_version(dinfo['release_number'])
 
         self.model         =  MODELS.get(self.pid, "unknown")
         self.loss_count    =  None
@@ -1754,7 +1906,7 @@ class GPSDODevice(GPSDO):
             'serial':   self.serial,
             'usb_id':   "%04x:%04x" % ( self.vid, self.pid ),
             'model':    self.model,
-            'firmware': "%d.%d" % ( self.version_major, self.version_minor ),
+            'firmware': self.firmware,
             'fout1':    _fraction_json(freq['fout1']),
             'fout2':    _fraction_json(freq['fout2']),
             'saved':    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1788,7 +1940,7 @@ class GPSDODevice(GPSDO):
             'product':      self.product,
             'manufacturer': self.manufacturer,
             'serial':       self.serial,
-            'firmware':     "%d.%d" % ( self.version_major, self.version_minor ),
+            'firmware':     self.firmware,
         }
 
         if status:
@@ -1854,30 +2006,80 @@ class GPSDODevice(GPSDO):
         self._poll_ubx(0x0a, 0x04)
 
 
-    # Receiver version, antenna, fix and satellites. NAV-SVINFO is also known
-    # to the u-blox 7 of older clocks, NAV-SAT is not.
-    GPS_STATE_MESSAGES = [ ( 0x0a, 0x04 ), ( 0x0a, 0x09 ), ( 0x01, 0x07 ), ( 0x01, 0x30 ) ]
+    # Receiver version, antenna, fix, satellites and clock accuracy.
+    # NAV-SVINFO is also known to the u-blox 7 of older clocks, NAV-SAT is
+    # not; NAV-SAT is asked for only if NAV-SVINFO gets no answer (receivers
+    # from the M9 on dropped NAV-SVINFO).
+    GPS_STATE_MESSAGES = [ ( 0x0a, 0x04 ), ( 0x0a, 0x09 ), ( 0x01, 0x07 ), ( 0x01, 0x30 ), ( 0x01, 0x22 ) ]
 
-    def poll_gps_state(self, duration = 3.0, callback = None):
+    # The same without the receiver version, which does not change: what
+    # `read_receiver()` asks for.
+    RECEIVER_MESSAGES = [ ( 0x0a, 0x09 ), ( 0x01, 0x07 ), ( 0x01, 0x30 ), ( 0x01, 0x22 ) ]
+
+    _UBX_NAMES = { ( 0x0a, 0x04 ): "MON-VER", ( 0x0a, 0x09 ): "MON-HW", ( 0x01, 0x07 ): "NAV-PVT",
+                   ( 0x01, 0x30 ): "NAV-SVINFO", ( 0x01, 0x35 ): "NAV-SAT", ( 0x01, 0x22 ): "NAV-CLOCK",
+                   ( 0x01, 0x03 ): "NAV-STATUS", ( 0x01, 0x04 ): "NAV-DOP", ( 0x01, 0x21 ): "NAV-TIMEUTC" }
+    _UBX_FALLBACK = { ( 0x01, 0x30 ): ( 0x01, 0x35 ) }
+
+    # Shortest time to wait for each answer. Answers usually arrive within a
+    # few hundred milliseconds, and waiting stops as soon as one is complete.
+    POLL_MIN_WAIT_S = 0.75
+
+    def poll_gps_state(self, duration = 3.0, callback = None, messages = None):
         """
-        Ask the receiver once for its version, antenna status, fix and
-        satellites. This changes no receiver setting.
+        Ask the receiver once for its version, antenna status, fix,
+        satellites and clock accuracy. This changes no receiver setting:
+        every request is a UBX message without payload, which the receiver
+        answers with its current data.
+
+        Each message gets `duration` divided by the number of messages (at
+        least `POLL_MIN_WAIT_S`) to arrive; waiting for one stops as soon as
+        its answer is complete.
 
         The receiver can have a fix while the status report of the clock says
         "unlocked": seen on an LBE-1418 with a u-blox 7 and firmware 0x0117.
 
+        :param messages: (class, id) pairs to ask for, default
+                         `GPS_STATE_MESSAGES`.
         :returns: Same as `read_gps()`.
         :rtype: dict
         """
 
+        messages = list(self.GPS_STATE_MESSAGES if messages is None else messages)
+        wait = max(duration / max(len(messages), 1), self.POLL_MIN_WAIT_S)
         latest = {}
         stats = {}
-        for message in self.GPS_STATE_MESSAGES:
+        result = None
+
+        def ask(message):
+            nonlocal result, stats
             self._poll_ubx(*message)
-            result = self.read_gps(duration = duration / len(self.GPS_STATE_MESSAGES), callback = callback)
+            name = self._UBX_NAMES.get(message, "UBX-%02X-%02X" % message)
+            result = self.read_gps(duration = wait, callback = callback, until = name)
             latest.update(result['messages'])
             stats = { k: v + stats.get(k, 0) for k, v in result['stats'].items() }
+            return name in latest
+
+        for message in messages:
+            if not ask(message) and message in self._UBX_FALLBACK:
+                ask(self._UBX_FALLBACK[message])
+        if result is None:
+            result = self.read_gps(duration = 0)
         return dict(result, messages = latest, summary = UBXParser.summary(latest), stats = stats)
+
+
+    def read_receiver(self, duration = 3.0, version = False):
+        """
+        Ask the receiver for its fix, satellites, antenna status and clock
+        accuracy, without the position. See `receiver_report()`.
+
+        :param version: Also ask for the receiver version (MON-VER).
+        :returns: Receiver report
+        :rtype: dict
+        """
+
+        messages = self.GPS_STATE_MESSAGES if version else self.RECEIVER_MESSAGES
+        return receiver_report(self.poll_gps_state(duration = duration, messages = messages))
 
 
     def _poll_ubx(self, msg_class, msg_id):
@@ -1889,7 +2091,7 @@ class GPSDODevice(GPSDO):
         self._send(buf)
 
 
-    def read_gps(self, duration = 3.0, callback = None):
+    def read_gps(self, duration = 3.0, callback = None, until = None):
         """
         Collect UBX messages from the interrupt endpoint.
 
@@ -1898,6 +2100,8 @@ class GPSDODevice(GPSDO):
         interrupt report also updates the lock status attributes.
 
         If `callback` is given, it is called with every decoded message.
+        If `until` names a message type (e.g. "NAV-PVT"), listening stops
+        as soon as such a message has arrived.
 
         :returns: Latest message of each type plus parser statistics.
         :rtype: dict
@@ -1924,6 +2128,8 @@ class GPSDODevice(GPSDO):
                 latest[msg['type']] = msg
                 if callback is not None:
                     callback(msg)
+            if until is not None and until in latest:
+                break
 
         return \
         {
@@ -1977,7 +2183,7 @@ class GPSDODevice(GPSDO):
             result += "Model:        %s\n"            % self.model
             result += "Manufacturer: %s\n"            % self.manufacturer
             result += "S/N:          %s\n"            % self.serial
-            result += "Firmware:     %d.%d\n"         % ( self.version_major, self.version_minor )
+            result += "Firmware:     %s\n"            % self.firmware
             result += "\n"
 
             result += "Device status\n"
@@ -2184,9 +2390,11 @@ class Monitor(object):
     running across unplugging and USB resets.
     """
 
-    def __init__(self, serial = None, device = None):
+    def __init__(self, serial = None, device = None, receiver = False):
         self.serial = serial
         self.device = device
+        # Also ask the GPS receiver for its fix (see `lock_state()`).
+        self.receiver = receiver
         self.open = {}          # path -> GPSDODevice
         self.state = {}         # serial -> last sample
         self.counters = {}      # serial -> { 'lock_lost': n, 'samples': n }
@@ -2230,16 +2438,24 @@ class Monitor(object):
         for path, d in self._devices():
             s = { 'time': now, 'serial': d.serial, 'path': path, 'model': d.model,
                   'usb_id': "%04x:%04x" % ( d.vid, d.pid ),
-                  'firmware': "%d.%d" % ( d.version_major, d.version_minor ) }
+                  'firmware': d.firmware }
             try:
                 st = d.read_status()
                 d.read_config()
                 freq = d.freqplan()[0]
+                rec = d.read_receiver() if self.receiver else None
                 s.update(up = True, sat_lock = st['sat_lock'], pll_lock = st['pll_lock'],
-                         locked = st['sat_lock'] and st['pll_lock'], loss_count = st['loss_count'],
+                         locked = lock_state(st, rec)['locked'], loss_count = st['loss_count'],
                          out1 = d.out1, out2 = d.out2,
                          fout1 = float(freq['fout1']) if freq['fout1'] is not None else None,
                          fout2 = float(freq['fout2']) if freq['fout2'] is not None else None)
+                if rec is not None:
+                    sats = rec.get('satellites') or {}
+                    s.update(receiver_answered = rec['answered'], receiver_fix = rec['fix_ok'],
+                             fix = rec['fix'], sats_used = sats.get('used'), sats_tracked = sats.get('tracked'),
+                             cno_used_mean = sats.get('cno_used_mean'),
+                             antenna = ( rec.get('antenna') or {} ).get('antenna'),
+                             time_acc_ns = rec.get('time_acc_ns'), freq_acc_ppb = rec.get('freq_acc_ppb'))
             except GPSDODeviceError as e:
                 s.update(up = False, error = str(e))
                 self.open.pop(path, None)
@@ -2272,11 +2488,16 @@ class Monitor(object):
             elif last is not None:
                 ev("device_down", s.get('error', "device lost"))
         if s['up'] and last is not None and last.get('up'):
-            for key, name in ( ( 'sat_lock', "GPS lock" ), ( 'pll_lock', "PLL lock" ) ):
+            for key, name in ( ( 'sat_lock', "GPS lock (clock flag)" ), ( 'pll_lock', "PLL lock" ),
+                               ( 'receiver_fix', "receiver fix" ) ):
+                if last.get(key) is None or s.get(key) is None:
+                    continue
                 if last[key] and not s[key]:
                     ev(key + "_lost", name + " lost")
                 elif not last[key] and s[key]:
                     ev(key + "_regained", name + " regained")
+            if s.get('antenna') and last.get('antenna') and s['antenna'] != last['antenna']:
+                ev("antenna_changed", "antenna %s -> %s" % ( last['antenna'], s['antenna'] ))
             if last['locked'] and not s['locked']:
                 c['lock_lost'] += 1
             if s['loss_count'] != last['loss_count']:
@@ -2312,12 +2533,30 @@ class Monitor(object):
                [ ( { 'serial': s }, 1 if x.get('up') else 0 ) for s, x in st ])
         metric("lbgpsdo_info", "Device identity", "gauge",
                [ ( { 'serial': s, 'model': x['model'], 'usb_id': x['usb_id'], 'firmware': x['firmware'] }, 1 ) for s, x in st ])
-        metric("lbgpsdo_sat_locked", "GPS receiver has a fix (1) or not (0)", "gauge",
+        metric("lbgpsdo_sat_locked", "GPS lock flag reported by the clock (1) or not (0); wrong on some clocks", "gauge",
                [ ( { 'serial': s }, x['sat_lock'] ) for s, x in up ])
         metric("lbgpsdo_pll_locked", "PLL locked (1) or not (0)", "gauge",
                [ ( { 'serial': s }, x['pll_lock'] ) for s, x in up ])
-        metric("lbgpsdo_locked", "GPS and PLL both locked", "gauge",
+        metric("lbgpsdo_locked", "PLL locked and GPS locked (by the receiver's fix with --receiver, else the clock's flag)", "gauge",
                [ ( { 'serial': s }, x['locked'] ) for s, x in up ])
+        rx = [ ( s, x ) for s, x in up if x.get('receiver_answered') ]
+        if self.receiver:
+            metric("lbgpsdo_receiver_answered", "GPS receiver answered the last poll (1) or not (0)", "gauge",
+                   [ ( { 'serial': s }, bool(x.get('receiver_answered')) ) for s, x in up ])
+            metric("lbgpsdo_receiver_fix", "GPS receiver has a valid fix (1) or not (0)", "gauge",
+                   [ ( { 'serial': s }, x['receiver_fix'] ) for s, x in rx if x.get('receiver_fix') is not None ])
+            metric("lbgpsdo_receiver_satellites_used", "Satellites used in the receiver's fix", "gauge",
+                   [ ( { 'serial': s }, x['sats_used'] ) for s, x in rx if x.get('sats_used') is not None ])
+            metric("lbgpsdo_receiver_satellites_tracked", "Satellites the receiver tracks", "gauge",
+                   [ ( { 'serial': s }, x['sats_tracked'] ) for s, x in rx if x.get('sats_tracked') is not None ])
+            metric("lbgpsdo_receiver_cno_mean_dbhz", "Mean signal level of the satellites used", "gauge",
+                   [ ( { 'serial': s }, float(x['cno_used_mean']) ) for s, x in rx if x.get('cno_used_mean') is not None ])
+            metric("lbgpsdo_receiver_antenna_ok", "Receiver reports the antenna as OK (1) or not (0)", "gauge",
+                   [ ( { 'serial': s }, x['antenna'] == "OK" ) for s, x in rx if x.get('antenna') ])
+            metric("lbgpsdo_receiver_time_accuracy_seconds", "Receiver's estimate of its time error", "gauge",
+                   [ ( { 'serial': s }, x['time_acc_ns'] / 1e9 ) for s, x in rx if x.get('time_acc_ns') is not None ])
+            metric("lbgpsdo_receiver_frequency_accuracy_ppb", "Receiver's estimate of its frequency error", "gauge",
+                   [ ( { 'serial': s }, float(x['freq_acc_ppb']) ) for s, x in rx if x.get('freq_acc_ppb') is not None ])
         metric("lbgpsdo_loss_count", "GPS signal loss count reported by the device", "gauge",
                [ ( { 'serial': s }, x['loss_count'] ) for s, x in up ])
         metric("lbgpsdo_output_enabled", "Output driver enabled", "gauge",
@@ -2360,7 +2599,7 @@ def _start_metrics_server(listen, monitor):
 
 
 def command_monitor(args):
-    monitor = Monitor(serial = args.serial, device = args.device)
+    monitor = Monitor(serial = args.serial, device = args.device, receiver = args.receiver)
     server = _start_metrics_server(args.listen, monitor) if args.listen else None
     n = 0
     try:
@@ -2384,13 +2623,25 @@ def command_monitor(args):
                 if not args.changes_only:
                     for s in samples:
                         if s.get('up'):
-                            sys.stdout.write("%s %-10s SAT %-8s PLL %-8s loss %d  out1 %s  out2 %s\n" % \
+                            rx = ""
+                            if 'receiver_answered' in s:
+                                if not s['receiver_answered']:
+                                    rx = "  RX no answer"
+                                else:
+                                    rx = "  RX %s" % ( "no fix" if s['fix'] in ( None, "no fix" ) else s['fix'] )
+                                    if s['sats_used'] is not None:
+                                        rx += " %d sats" % s['sats_used']
+                                    if s['time_acc_ns'] is not None:
+                                        rx += " tAcc %d ns" % s['time_acc_ns']
+                                    rx += "  %s" % ( "LOCKED" if s['locked'] else "NOT LOCKED" )
+                            sys.stdout.write("%s %-10s SAT %-8s PLL %-8s loss %d  out1 %s  out2 %s%s\n" % \
                                 ( stamp, s['serial'],
                                   "locked" if s['sat_lock'] else "UNLOCKED",
                                   "locked" if s['pll_lock'] else "UNLOCKED",
                                   s['loss_count'],
                                   "%.0f Hz" % s['fout1'] if s['out1'] and s['fout1'] else "off",
-                                  "%.0f Hz" % s['fout2'] if s['out2'] and s['fout2'] else "off" ))
+                                  "%.0f Hz" % s['fout2'] if s['out2'] and s['fout2'] else "off",
+                                  rx ))
                         else:
                             sys.stdout.write("%s %-10s DOWN: %s\n" % ( stamp, s['serial'], s.get('error', "") ))
                 if not samples and n == 1:
@@ -2436,9 +2687,12 @@ def _write_text_atomic(path, text):
 UDEV_RULE_DIRS = [ "/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d" ]
 
 
-def doctor():
+def doctor(receiver = False):
     """
     Check everything needed to use a device and explain what is missing.
+
+    With `receiver`, every device's GPS receiver is also asked for its own
+    fix, and GPS lock is judged by that (see `lock_state()`).
 
     :returns: List of checks, each { 'check', 'status' ('ok'|'warn'|'fail'), 'detail' }.
     :rtype: list of dict
@@ -2456,7 +2710,9 @@ def doctor():
 
     try:
         h = _hid()
-        if isinstance(h, _CythonHidapi):
+        if type(h).__name__ == "SimulatedHid":
+            add("hidapi", "ok", "simulated clocks (LBGPSDO_SIMULATE is set), no hardware is used")
+        elif isinstance(h, _CythonHidapi):
             add("hidapi", "ok", "python 'hidapi' package (python3-hid) loaded, using its %s module" % h.module.__name__)
         else:
             add("hidapi", "ok", "python 'hid' package and hidapi library loaded")
@@ -2516,23 +2772,504 @@ def doctor():
                 st = d.read_status()
                 d.read_config()
                 freq = d.freqplan()[0]
-            add(name, "ok" if st['sat_lock'] and st['pll_lock'] else "warn",
-                "%s, firmware %d.%d, GPS %s, PLL %s, loss count %d, output 1 %s, output 2 %s" % \
+                rec = d.read_receiver() if receiver else None
+            ls = lock_state(st, rec)
+            add(name, "ok" if ls['locked'] else "warn",
+                "%s, firmware %s, GPS flag %s, PLL %s, loss count %d, output 1 %s, output 2 %s" % \
                 ( MODELS.get(dinfo['product_id'], "unknown model"),
-                  ( dinfo['release_number'] >> 8 ), dinfo['release_number'] & 0xff,
+                  firmware_version(dinfo['release_number']),
                   "locked" if st['sat_lock'] else "NOT locked",
                   "locked" if st['pll_lock'] else "NOT locked",
                   st['loss_count'],
                   ( "%.0f Hz" % freq['fout1'] if freq['fout1'] is not None else "?" ) + ( "" if d.out1 else " (off)" ),
                   ( "%.0f Hz" % freq['fout2'] if freq['fout2'] is not None else "?" ) + ( "" if d.out2 else " (off)" ) ))
+            if rec is not None:
+                detail = receiver_text(rec)
+                if ls['flag_disagrees']:
+                    detail += "; " + FLAG_DISAGREES_TEXT
+                add("receiver %s" % dinfo['serial_number'], "ok" if rec.get('fix_ok') else "warn", detail)
         except GPSDODeviceError as e:
             add(name, "fail", str(e))
 
     return checks
 
 
+#
+# Receiver survey
+#
+
+SKY_SECTORS = ( "N", "NE", "E", "SE", "S", "SW", "W", "NW" )
+SKY_ELEVATIONS = ( ( "low (below 20 deg)", 0, 20 ), ( "middle (20 to 50 deg)", 20, 50 ), ( "high (50 deg and up)", 50, 91 ) )
+# A sky sector this much weaker than the average is pointed out.
+SKY_WEAK_DB = 6
+
+
+class _Sky(object):
+    """
+    Signal levels per direction, summed over a survey. Only sectors of the
+    sky are kept, never which satellite was where at what time.
+    """
+
+    def __init__(self):
+        self.az = { name: [ 0, 0, 0 ] for name in SKY_SECTORS }     # readings, C/N0 sum, used
+        self.el = { name: [ 0, 0, 0 ] for name, _, _ in SKY_ELEVATIONS }
+
+    def add(self, satellites):
+        for x in satellites:
+            if not x['cno'] or not 0 <= x['elev'] <= 90:
+                continue
+            for bucket in ( self.az[SKY_SECTORS[int(( x['azim'] % 360 + 22.5 ) // 45) % 8]],
+                            self.el[next(n for n, lo, hi in SKY_ELEVATIONS if lo <= x['elev'] < hi)] ):
+                bucket[0] += 1
+                bucket[1] += x['cno']
+                bucket[2] += 1 if x['used'] else 0
+
+    @staticmethod
+    def _rows(table, key):
+        return [ { key: name, 'readings': n, 'cno_mean': round(total / n, 1) if n else None,
+                   'used_percent': round(100 * used / n) if n else None }
+                 for name, ( n, total, used ) in table.items() ]
+
+    def result(self):
+        return { 'azimuth': self._rows(self.az, 'sector'), 'elevation': self._rows(self.el, 'band') }
+
+
+def _stats(values, median = False):
+    values = [ v for v in values if v is not None ]
+    if not values:
+        return None
+    result = { 'min': min(values), 'mean': round(sum(values) / len(values), 2), 'max': max(values) }
+    if median:
+        v = sorted(values)
+        result['median'] = v[len(v) // 2] if len(v) % 2 else ( v[len(v) // 2 - 1] + v[len(v) // 2] ) / 2
+    return result
+
+
+def survey_summary(samples, sky = None):
+    """
+    Summary of survey samples: how often the receiver had a fix, satellites
+    and signal levels, clock accuracy, antenna, and notes on what stands out.
+    """
+
+    n = len(samples)
+    answered = [ x for x in samples if x['answered'] ]
+    # Samples where one of the answers is missing: no fix data or no satellite list.
+    partial = [ x for x in answered if x['fix_ok'] is None or x['sats_tracked'] is None ]
+    def pct(number):
+        return round(100 * number / n, 1) if n else None
+
+    def count(xs, key):
+        return { v: sum(1 for x in xs if x.get(key) == v) for v in sorted({ x[key] for x in xs if x.get(key) }) }
+
+    fixed = [ x for x in samples if x['fix_ok'] ]
+    summary = \
+    {
+        'samples':            n,
+        'duration_s':         round(samples[-1]['elapsed_s'], 1) if samples else 0,
+        'receiver_answered':  len(answered),
+        'incomplete_answers': len(partial),
+        'fix_percent':        pct(len(fixed)),
+        'fix_3d_percent':     pct(sum(1 for x in fixed if x['fix'] == "3D")),
+        'fix_lost':           sum(1 for a, b in zip(samples, samples[1:]) if a['fix_ok'] and b['fix_ok'] is False),
+        'pll_locked_percent': pct(sum(1 for x in samples if x['pll_lock'])),
+        'flag_locked_percent': pct(sum(1 for x in samples if x['sat_lock'])),
+        'locked_percent':     pct(sum(1 for x in samples if x['locked'])),
+        'sats_used':          _stats([ x['sats_used'] for x in answered ]),
+        'sats_tracked':       _stats([ x['sats_tracked'] for x in answered ]),
+        'cno_used_mean':      _stats([ x['cno_used_mean'] for x in answered ]),
+        'cno_best':           max(( x['cno_max'] for x in answered if x['cno_max'] is not None ), default = None),
+        'pdop':               _stats([ x['pdop'] for x in fixed ], median = True),
+        'time_acc_ns':        _stats([ x['time_acc_ns'] for x in fixed ], median = True),
+        'freq_acc_ppb':       _stats([ x['freq_acc_ppb'] for x in fixed ], median = True),
+        'antenna':            count(answered, 'antenna'),
+        'jamming':            count(answered, 'jamming'),
+        'loss_count':         { 'first': samples[0]['loss_count'], 'last': samples[-1]['loss_count'] } if samples else None,
+    }
+    if sky is not None:
+        summary['sky'] = sky
+
+    notes = []
+    if n and not answered:
+        notes.append("The receiver never answered; this clock may not pass receiver queries through.")
+    elif n:
+        if partial:
+            notes.append("%d of %d samples miss part of the receiver's answer (fix or satellites); another program "
+                         "using the clock at the same time can take answers away." % ( len(partial), n ))
+        nofix = sum(1 for x in samples if x['fix_ok'] is False)
+        if nofix:
+            notes.append("The receiver had no valid fix in %d of %d samples." % ( nofix, n ))
+        if summary['fix_lost']:
+            notes.append("The fix was lost %d times." % summary['fix_lost'])
+        if summary['cno_best'] is not None and summary['cno_best'] < SELFTEST_MIN_CNO:
+            notes.append("Weak signals (best %d dB-Hz): check the antenna's view of the sky and its cable." % summary['cno_best'])
+        bad = { k: v for k, v in summary['antenna'].items() if k != "OK" }
+        if bad:
+            notes.append("Antenna reported as %s in some samples." % ", ".join("%s (%d)" % kv for kv in bad.items()))
+        jam = { k: v for k, v in summary['jamming'].items() if k in ( "warning", "critical" ) }
+        if jam:
+            notes.append("Jamming indicator %s: a strong signal near 1575 MHz disturbs the receiver." % ", ".join(jam))
+    if summary['pll_locked_percent'] is not None and summary['pll_locked_percent'] < 100:
+        notes.append("The PLL was unlocked in %d of %d samples." % ( sum(1 for x in samples if not x['pll_lock']), n ))
+    if fixed and summary['flag_locked_percent'] == 0:
+        notes.append("The clock's own GPS flag said unlocked all the time while the receiver had a fix "
+                     "(known fault of some clocks, see README).")
+    if sky:
+        rows = [ r for r in sky['azimuth'] if r['readings'] >= 3 ]
+        total = sum(r['readings'] for r in rows)
+        if total:
+            mean = sum(r['cno_mean'] * r['readings'] for r in rows) / total
+            weak = [ r['sector'] for r in rows if r['cno_mean'] <= mean - SKY_WEAK_DB ]
+            if weak:
+                notes.append("Signals from %s are %d dB or more below the average: something may block the view there." %
+                             ( ", ".join(weak), SKY_WEAK_DB ))
+    summary['notes'] = notes
+    return summary
+
+
+def survey(d, duration, interval = 10.0, callback = None, poll_duration = 3.0):
+    """
+    Ask the receiver for its state every `interval` seconds for `duration`
+    seconds and summarise: fix availability, satellites, signal levels per
+    sky sector, antenna, and the receiver's time and frequency accuracy.
+    Read-only, like `read_receiver()`, and without the position.
+
+    Ctrl-C ends the survey early; the samples so far are summarised.
+
+    :param d: An open :class:`GPSDODevice`.
+    :param callback: Called with each sample as it is taken.
+    :returns: { 'samples': [...], 'summary': {...} }
+    :rtype: dict
+    """
+
+    samples = []
+    sky = _Sky()
+    start = time.monotonic()
+    k = 0
+    try:
+        while True:
+            result = d.poll_gps_state(duration = poll_duration, messages = GPSDODevice.RECEIVER_MESSAGES)
+            rec = receiver_report(result)
+            status = result['status']
+            sats = rec.get('satellites') or {}
+            ant = rec.get('antenna') or {}
+            sat_msg = result['messages'].get("NAV-SVINFO") or result['messages'].get("NAV-SAT")
+            if sat_msg:
+                sky.add(sat_msg['satellites'])
+            sample = \
+            {
+                'time':          time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                'elapsed_s':     round(time.monotonic() - start, 2),
+                'pll_lock':      status['pll_lock'],
+                'sat_lock':      status['sat_lock'],
+                'loss_count':    status['loss_count'],
+                'locked':        lock_state(status, rec)['locked'],
+                'answered':      rec['answered'],
+                'fix':           rec['fix'],
+                'fix_ok':        rec['fix_ok'],
+                'sats_used':     sats.get('used'),
+                'sats_tracked':  sats.get('tracked'),
+                'cno_used_mean': sats.get('cno_used_mean'),
+                'cno_max':       sats.get('cno_max'),
+                'pdop':          rec.get('pdop') if rec['fix_ok'] else None,
+                'antenna':       ant.get('antenna'),
+                'jamming':       ant.get('jamming'),
+                'time_acc_ns':   rec.get('time_acc_ns'),
+                'freq_acc_ppb':  rec.get('freq_acc_ppb'),
+            }
+            samples.append(sample)
+            if callback is not None:
+                callback(sample)
+            k += 1
+            due = start + k * interval
+            if due > start + duration:
+                break
+            time.sleep(max(0.0, due - time.monotonic()))
+    except KeyboardInterrupt:
+        pass
+    return { 'samples': samples, 'summary': survey_summary(samples, sky.result()) }
+
+
+SURVEY_CSV_FIELDS = ( 'time', 'elapsed_s', 'pll_lock', 'sat_lock', 'locked', 'loss_count', 'answered', 'fix', 'fix_ok',
+                      'sats_used', 'sats_tracked', 'cno_used_mean', 'cno_max', 'pdop', 'antenna', 'jamming',
+                      'time_acc_ns', 'freq_acc_ppb' )
+
+
+def _survey_line(x):
+    if not x['answered']:
+        rx = "receiver did not answer"
+    else:
+        if x['fix'] is None:
+            rx = "no fix answer"
+        else:
+            rx = "%-7s" % ( "no fix" if x['fix'] == "no fix" else x['fix'] + ( "" if x['fix_ok'] else "?" ) )
+        if x['sats_used'] is not None:
+            rx += " %2d/%-2d sats" % ( x['sats_used'], x['sats_tracked'] )
+        else:
+            rx += "  no satellite answer"
+        if x['cno_used_mean'] is not None:
+            rx += "  %4.1f dB-Hz" % x['cno_used_mean']
+        if x['time_acc_ns'] is not None:
+            rx += "  tAcc %d ns" % x['time_acc_ns']
+        if x['freq_acc_ppb'] is not None:
+            rx += "  fAcc %s ppb" % _short_number(x['freq_acc_ppb'])
+        if x['antenna'] and x['antenna'] != "OK":
+            rx += "  antenna %s" % x['antenna']
+    return "%7.1f s  %s  PLL %s  %s\n" % ( x['elapsed_s'], rx, "locked" if x['pll_lock'] else "UNLOCKED",
+                                          "LOCKED" if x['locked'] else "NOT LOCKED" )
+
+
+def _survey_text(summary):
+    s = summary
+    out = [ "Survey: %d samples over %s s, receiver answered %d%s" % \
+            ( s['samples'], s['duration_s'], s['receiver_answered'],
+              " (%d incompletely)" % s['incomplete_answers'] if s['incomplete_answers'] else "" ) ]
+    if s['samples']:
+        out.append("  fix %s %% of the time (3D %s %%), lost %d times; locked %s %%, PLL %s %%, clock's GPS flag %s %%" % \
+                   ( s['fix_percent'], s['fix_3d_percent'], s['fix_lost'], s['locked_percent'],
+                     s['pll_locked_percent'], s['flag_locked_percent'] ))
+    def rng(st, fmt):
+        return ( fmt % st['min'] + " / " + fmt % st['mean'] + " / " + fmt % st['max'] ) if st else "-"
+
+    if s['sats_used']:
+        out.append("  satellites used    min / mean / max  %s (tracked %s)" % ( rng(s['sats_used'], "%g"), rng(s['sats_tracked'], "%g") ))
+    if s['cno_used_mean']:
+        out.append("  signal, used ones  min / mean / max  %s dB-Hz, best %s dB-Hz" % ( rng(s['cno_used_mean'], "%.1f"), s['cno_best'] ))
+    if s['time_acc_ns']:
+        out.append("  time accuracy      min / median / max  %g / %g / %g ns" % \
+                   ( s['time_acc_ns']['min'], s['time_acc_ns']['median'], s['time_acc_ns']['max'] ))
+    if s['freq_acc_ppb']:
+        out.append("  frequency accuracy min / median / max  %s / %s / %s ppb" % \
+                   tuple(_short_number(s['freq_acc_ppb'][k]) for k in ( 'min', 'median', 'max' )))
+    if s['antenna']:
+        out.append("  antenna            %s" % ", ".join("%s %d" % kv for kv in s['antenna'].items()))
+    sky = s.get('sky')
+    if sky and any(r['readings'] for r in sky['azimuth']):
+        out.append("  sky, mean C/N0     " + "  ".join("%s %s" % ( r['sector'], "%.0f" % r['cno_mean'] if r['readings'] else "-" )
+                                                    for r in sky['azimuth']))
+        out.append("  by elevation       " + "  ".join("%s %s" % ( r['band'].split()[0], "%.0f" % r['cno_mean'] if r['readings'] else "-" )
+                                                    for r in sky['elevation']))
+    for note in s['notes']:
+        out.append("  note: " + note)
+    return "\n".join(out) + "\n"
+
+
+#
+# Self-test
+#
+
+# Time and frequency accuracy of the receiver above which the self-test
+# warns. A u-blox receiver with a good fix reports some 10 to 50 ns and well
+# below 1 ppb.
+SELFTEST_TIME_ACC_NS = 100
+SELFTEST_FREQ_ACC_PPB = 1.0
+# Weakest best satellite signal that still counts as a good antenna view.
+SELFTEST_MIN_CNO = 30
+
+
+def selftest(d, reports = 10):
+    """
+    Read-only check of a clock: USB transfers, status reports, settings,
+    frequency plan, PLL lock, receiver, antenna, fix and the receiver's own
+    time and frequency accuracy. Nothing is written to the clock or to the
+    receiver: the test only reads reports and asks the receiver for its
+    current data (UBX requests without payload).
+
+    :param d: An open :class:`GPSDODevice`.
+    :param reports: Number of status reports to read.
+    :returns: List of checks, each { 'check', 'status' ('ok'|'warn'|'fail'),
+              'detail' }, plus 'value' with the measured data where useful.
+    :rtype: list of dict
+    """
+
+    import os
+    import tempfile
+    checks = []
+
+    def add(check, status, detail, value = None):
+        c = { 'check': check, 'status': status, 'detail': detail }
+        if value is not None:
+            c['value'] = value
+        checks.append(c)
+
+    add("device", "warn" if d.serial in ( "", "0000000000" ) else "ok",
+        "%s (%04x:%04x), serial %s, firmware %s%s" % \
+        ( d.model, d.vid, d.pid, d.serial or "(none)", d.firmware,
+          ". The clock reports no serial number; this was seen after starting it without antenna, "
+          "so try unplugging and replugging it with the antenna connected"
+          if d.serial == "0000000000" else "" ),
+        { 'usb_id': "%04x:%04x" % ( d.vid, d.pid ), 'serial': d.serial, 'firmware': d.firmware })
+
+    # Status reports: they must keep coming, and the loss count must not move.
+    times = []
+    status = []
+    start = time.monotonic()
+    try:
+        for _ in range(reports):
+            status.append(d.read_status())
+            times.append(time.monotonic())
+    except GPSDODeviceError as e:
+        add("status reports", "fail", "%d of %d reports arrived: %s" % ( len(status), reports, e ))
+        return checks
+    span = times[-1] - start
+    losses = sorted(set(st['loss_count'] for st in status))
+    add("status reports", "ok" if len(losses) == 1 else "warn",
+        "%d reports in %.2f s, loss count %s" % ( reports, span, " -> ".join(str(x) for x in losses) ),
+        { 'reports': reports, 'seconds': round(span, 3), 'loss_count': losses[-1] })
+    pll = [ st['pll_lock'] for st in status ]
+    flag = [ st['sat_lock'] for st in status ]
+    if all(pll):
+        add("PLL lock", "ok", "locked in all %d reports" % reports)
+    else:
+        add("PLL lock", "fail", "unlocked in %d of %d reports: the outputs are not locked. If it stays unlocked "
+                                "although the receiver has a fix, unplug and replug the clock" % ( pll.count(False), reports ))
+
+    # Settings: read twice, both reads must agree, and the plan must be valid.
+    try:
+        first = d.read_config(update = False)
+        second = d.read_config()
+    except GPSDODeviceError as e:
+        add("settings", "fail", "reading the settings failed: %s" % e)
+        return checks
+    if first != second:
+        add("settings", "fail", "two reads of the settings differ: %s" %
+            ", ".join(k for k in first if first[k] != second.get(k)))
+    else:
+        add("settings", "ok", "read twice, both reads agree")
+    plan = d.plan()
+    freq = plan['freq']
+    outputs = []
+    for n in ( "1", "2" ):
+        f = freq.get('fout' + n)
+        if f is None or ( n == "2" and d.pid == 0x2211 ):
+            continue
+        outputs.append("output %s %s Hz%s" % ( n, _short_hz(f['value']), "" if getattr(d, 'out' + n) else " (off)" ))
+    if plan['valid']:
+        add("frequency plan", "ok", "%s, drive %d mA" % ( ", ".join(outputs), plan['config']['level_ma'] ),
+            { 'fout1': freq.get('fout1'), 'fout2': freq.get('fout2'), 'level_ma': plan['config']['level_ma'] })
+    else:
+        add("frequency plan", "fail", "the settings in the clock break PLL limits: %s" %
+            "; ".join("%s: %s" % kv for kv in plan['errors'].items()))
+
+    # Backup round trip through a temporary file, without writing the clock.
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix = "lbgpsdo-selftest-", suffix = ".json")
+        os.close(fd)
+        data = d.asdict()
+        data['meta'] = d.backup_meta()
+        _write_json_atomic(tmp, data)
+        with open(tmp) as f:
+            back = config_from_json(json.load(f))
+        same = all(back.get(k) == getattr(d, k) for k in CONFIG_KEYS)
+        add("backup", "ok" if same else "fail",
+            "saved to a temporary file and read back unchanged" if same else "a saved backup reads back different settings")
+    except (OSError, ValueError, GPSDOConfigurationException) as e:
+        add("backup", "fail", "saving or reading a backup failed: %s" % e)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    # Receiver: version, antenna, fix, satellites, clock accuracy.
+    rec = d.read_receiver(version = True)
+    if not rec['answered']:
+        add("receiver", "warn", "no answer to receiver queries; this clock may not pass them through")
+    else:
+        ver = rec.get('receiver')
+        add("receiver", "ok", "u-blox, software %s, hardware %s" % ( ver['sw_version'], ver['hw_version'] ) if ver
+                              else "answered", ver)
+        ant = rec.get('antenna')
+        if ant:
+            if ant['antenna'] in ( "short", "open" ):
+                level = "fail"
+            elif ant['antenna'] == "OK" and ant['jamming'] in ( "ok", "unknown" ):
+                level = "ok"
+            else:
+                level = "warn"
+            add("antenna", level, "%s, power %s, jamming indicator %s, noise %d, gain %.1f %%" % \
+                ( ant['antenna'], ant['antenna_power'], ant['jamming'], ant['noise'], ant['agc_percent'] ), ant)
+        if rec['fix_ok'] is not None:
+            if rec['fix_ok']:
+                text = "%s fix, valid" % rec['fix']
+            else:
+                text = ( "no fix" if rec['fix'] == "no fix" else "%s fix, not valid" % rec['fix'] ) + \
+                       ": the outputs are not steered by GPS"
+            add("fix", "ok" if rec['fix_ok'] and rec['fix'] == "3D" else "warn", text,
+                { 'fix': rec['fix'], 'fix_ok': rec['fix_ok'], 'num_sv': rec.get('num_sv'), 'pdop': rec.get('pdop') })
+        sats = rec.get('satellites')
+        if sats:
+            best = sats.get('cno_max') or 0
+            add("satellites", "ok" if sats['used'] >= 4 and best >= SELFTEST_MIN_CNO else "warn",
+                "%d of %d used, %sbest %d dB-Hz%s" % \
+                ( sats['used'], sats['tracked'],
+                  "%.1f dB-Hz on average for the used ones, " % sats['cno_used_mean']
+                  if sats.get('cno_used_mean') is not None else "", best,
+                  "" if best >= SELFTEST_MIN_CNO else "; weak signals: check the antenna's view of the sky and its cable" ),
+                sats)
+        tacc, facc = rec.get('time_acc_ns'), rec.get('freq_acc_ppb')
+        if tacc is not None or facc is not None:
+            good = ( tacc is None or tacc <= SELFTEST_TIME_ACC_NS ) and ( facc is None or facc <= SELFTEST_FREQ_ACC_PPB )
+            parts = []
+            if tacc is not None:
+                parts.append("time +-%d ns" % tacc)
+            if facc is not None:
+                parts.append("frequency +-%s ppb" % _short_number(facc))
+                f1 = freq.get('fout1')
+                if f1:
+                    parts.append("+-%s Hz at %s Hz" % ( "%.2g" % ( f1['value'] * facc * 1e-9 ), _short_hz(f1['value']) ))
+            add("reference accuracy", "ok" if good else "warn",
+                "receiver's own estimate: %s. The outputs follow the receiver through the PLL; their real error "
+                "is best measured against another reference" % ", ".join(parts),
+                { 'time_acc_ns': tacc, 'freq_acc_ppb': facc })
+
+    ls = lock_state(status[-1], rec)
+    if ls['flag_disagrees']:
+        add("GPS flag", "warn", "the clock reports GPS %s, its receiver %s. %s" % \
+            ( "locked" if status[-1]['sat_lock'] else "unlocked",
+              "has a fix" if rec['fix_ok'] else "has no fix",
+              "Known fault of some clocks (LBE-1418 with u-blox 7, firmware 1.17); judge lock by the receiver and the PLL"
+              if rec['fix_ok'] else "The receiver has no fix; the clock may be in holdover" ))
+    else:
+        add("GPS flag", "ok" if all(flag) else "warn",
+            "locked in all reports" if all(flag) else "unlocked in %d of %d reports" % ( flag.count(False), reports ))
+    add("lock", "ok" if ls['locked'] else "warn",
+        ( "locked: PLL locked and GPS by the %s" if ls['locked'] else "NOT locked (PLL %s, GPS by the %s)" ) %
+        ( ( ls['gps_from'], ) if ls['locked'] else ( "locked" if status[-1]['pll_lock'] else "unlocked", ls['gps_from'] ) ),
+        ls)
+    return checks
+
+
+def _short_hz(hz):
+    return ( "%.6f" % hz ).rstrip("0").rstrip(".")
+
+
+def command_selftest(args):
+    results = []
+    for d in GPSDODevice.openall(serial = args.serial, device = args.device):
+        with d:
+            results.append({ 'serial': d.serial, 'path': d.path, 'checks': selftest(d, reports = args.reports) })
+    if args.json:
+        _emit_json(results)
+    else:
+        for r in results:
+            sys.stdout.write("Self-test of %s (%s), nothing is written to the clock\n" % ( r['serial'], r['path'] ))
+            for c in r['checks']:
+                sys.stdout.write("[%-4s] %-19s %s\n" % ( c['status'].upper(), c['check'], c['detail'] ))
+            fails = sum(c['status'] == "fail" for c in r['checks'])
+            warns = sum(c['status'] == "warn" for c in r['checks'])
+            sys.stdout.write("%s: %d failed, %d warnings\n\n" % ( "FAILED" if fails else "PASSED", fails, warns ))
+    worst = [ c['status'] for r in results for c in r['checks'] ]
+    if "fail" in worst:
+        return 1
+    if args.strict and "warn" in worst:
+        return 3
+    return 0
+
+
 def command_doctor(args):
-    checks = doctor()
+    checks = doctor(receiver = args.receiver)
     if args.json:
         _emit_json(checks)
     else:
@@ -2606,7 +3343,14 @@ def command_status(args):
     infos = []
     for d in GPSDODevice.openall(serial = args.serial, device = args.device):
         with d:
-            infos.append(d.info(config = False))
+            info = d.info(config = False)
+            if args.receiver:
+                rec = d.read_receiver()
+                ls = lock_state(info['status'], rec)
+                info['receiver'] = rec
+                info['status'].update(locked = ls['locked'], gps_from = ls['gps_from'],
+                                      flag_disagrees = ls['flag_disagrees'])
+            infos.append(info)
 
     if args.json:
         _emit_json(infos)
@@ -2621,6 +3365,11 @@ def command_status(args):
                     "locked" if st['pll_lock'] else "unlocked",
                     st['loss_count'],
                 ))
+            if 'receiver' in i:
+                sys.stdout.write("%-8s  receiver: %s\n" % ( "", receiver_text(i['receiver']) ))
+                if st['flag_disagrees']:
+                    sys.stdout.write("%-8s  note: %s\n" % ( "", FLAG_DISAGREES_TEXT ))
+                sys.stdout.write("%-8s  %s\n" % ( "", "LOCKED" if st['locked'] else "NOT LOCKED" ))
 
     if args.check:
         # Exit code for monitoring: 0 all locked, 3 a device is not locked,
@@ -2833,6 +3582,8 @@ def command_preset(args):
 
 
 def command_gps(args):
+    if args.survey is not None:
+        return command_gps_survey(args)
     with GPSDODevice.open(serial = args.serial, device = args.device) as d:
         if args.enable_stream:
             if d.pid != 0x2211 and not args.force:
@@ -2865,6 +3616,41 @@ def command_gps(args):
                 ( st['reports'], st['ubx_reports'], st['messages'], st['checksum_errors'] ))
             if st['reports'] and not st['ubx_reports']:
                 sys.stdout.write("The device sent no GPS data. See README (gps command) about --enable-stream.\n")
+    return 0
+
+
+def command_gps_survey(args):
+    if args.survey <= 0 or args.interval <= 0:
+        raise GPSDOConfigurationException({ 'survey': "--survey and --interval need a positive number of seconds." })
+    csv_file = writer = None
+    if args.csv:
+        import csv
+        csv_file = open(args.csv, "w", newline = "")
+        writer = csv.DictWriter(csv_file, fieldnames = SURVEY_CSV_FIELDS, extrasaction = "ignore")
+        writer.writeheader()
+
+    def show(sample):
+        if writer is not None:
+            writer.writerow(sample)
+            csv_file.flush()
+        if not args.json:
+            sys.stdout.write(_survey_line(sample))
+            sys.stdout.flush()
+
+    try:
+        with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+            if not args.json:
+                sys.stdout.write("Surveying %s for %g s, a sample every %g s (Ctrl-C ends early). "
+                                 "Read-only, the position is not recorded.\n" % ( d.serial, args.survey, args.interval ))
+            result = survey(d, args.survey, interval = args.interval, callback = show, poll_duration = args.duration)
+    finally:
+        if csv_file is not None:
+            csv_file.close()
+
+    if args.json:
+        _emit_json(result)
+    else:
+        sys.stdout.write("\n" + _survey_text(result['summary']))
     return 0
 
 
@@ -3115,6 +3901,15 @@ def parser_get_config(args):
     return result
 
 
+def parser_add_receiver(p):
+    p.add_argument(
+        '-r', '--receiver',
+        action = 'store_true',
+        help = "Also ask the GPS receiver for its own fix, satellites and clock accuracy "
+               "(never the position) and judge GPS lock by that fix. Use it on clocks "
+               "whose own GPS flag is wrong")
+
+
 def parser_add_json(p):
     p.add_argument(
         '-j', '--json',
@@ -3174,7 +3969,9 @@ def build_parser():
     parser_status.add_argument(
         '--check',
         action = 'store_true',
-        help = "Exit with code 3 unless every device has SAT and PLL lock (1 if no device)")
+        help = "Exit with code 3 unless every device is locked (1 if no device): "
+               "PLL lock plus the GPS flag, or with --receiver the receiver's fix")
+    parser_add_receiver(parser_status)
     parser_status.set_defaults(func = command_status)
 
 
@@ -3405,6 +4202,25 @@ def build_parser():
         action = 'store_true',
         help = "Allow --enable-stream on devices where it is untested")
 
+    parser_gps.add_argument(
+        '--survey',
+        type = float,
+        metavar = 'S',
+        help = "Ask the receiver for fix, satellites, signal per sky sector, antenna and clock accuracy "
+               "every --interval seconds for S seconds and summarise (read-only, never the position)")
+
+    parser_gps.add_argument(
+        '--interval',
+        type = float,
+        default = 10.0,
+        metavar = 'S',
+        help = "Seconds between survey samples (default 10)")
+
+    parser_gps.add_argument(
+        '--csv',
+        metavar = 'FILE',
+        help = "Also write each survey sample to FILE as CSV")
+
     parser_gps.set_defaults(func = command_gps)
 
 
@@ -3435,6 +4251,8 @@ def build_parser():
         action = 'store_true',
         help = "Only print events (lock lost or regained, loss count, device lost or found)")
 
+    parser_add_receiver(parser_monitor)
+
     parser_monitor.add_argument(
         '--prometheus-file',
         metavar = 'FILE',
@@ -3453,7 +4271,28 @@ def build_parser():
         help = "Check hidapi, udev rule, permissions and devices")
 
     parser_add_json(parser_doctor)
+    parser_add_receiver(parser_doctor)
     parser_doctor.set_defaults(func = command_doctor)
+
+
+    parser_selftest = subparsers.add_parser(
+        'selftest',
+        help = "Read-only check of a clock: transfers, settings, PLL, receiver, antenna, fix and "
+               "the receiver's time and frequency accuracy")
+
+    parser_add_device(parser_selftest)
+    parser_add_json(parser_selftest)
+    parser_selftest.add_argument(
+        '--reports',
+        type = int,
+        default = 10,
+        metavar = 'N',
+        help = "Status reports to read (default 10)")
+    parser_selftest.add_argument(
+        '--strict',
+        action = 'store_true',
+        help = "Exit with code 3 if a check warns (1 if one fails, else 0)")
+    parser_selftest.set_defaults(func = command_selftest)
 
 
     parser_pll = subparsers.add_parser(

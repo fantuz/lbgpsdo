@@ -1,0 +1,203 @@
+Desktop app
+===========
+
+`lbgpsdo-gui` is a small window for the dual output GPS Reference Clock
+(LBE-1418 family, USB `1dd2:2210`) and the Mini GPS Reference Clock
+(`1dd2:2211`). It uses the same code as the `lbgpsdo` command line tool.
+The LBE-1420, LBE-1421 and LBE-1423 are not supported by the window; the
+command line tool `lbe142x` in the same download handles them.
+
+![The window with a simulated clock: PLL locked, the receiver has a fix, the clock's own GPS flag says unlocked](../assets/screenshot.png)
+
+Download
+--------
+
+Each [release](https://github.com/fantuz/lbgpsdo/releases/latest) has one
+archive per system. It holds the window (`lbgpsdo-gui`, on macOS
+`lbgpsdo.app`) and the command line tools `lbgpsdo` and `lbe142x` (for the
+LBE-1420, LBE-1421 and LBE-1423), and needs no Python installation.
+
+| System | Archive |
+|--------|---------|
+| Windows x64 | [lbgpsdo-windows-x86_64.zip](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-windows-x86_64.zip) |
+| Windows Arm64 | [lbgpsdo-windows-arm64.zip](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-windows-arm64.zip) |
+| macOS Apple silicon | [lbgpsdo-macos-arm64.zip](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-macos-arm64.zip) |
+| macOS Intel | [lbgpsdo-macos-x86_64.zip](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-macos-x86_64.zip) |
+| Linux x64 | [lbgpsdo-linux-x86_64.tar.gz](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-linux-x86_64.tar.gz) |
+| Linux Arm64 | [lbgpsdo-linux-arm64.tar.gz](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-linux-arm64.tar.gz) |
+
+The links always point to the newest release. Each release also lists the
+archives with the version in their name, and `SHA256SUMS` to check a download
+(`shasum -a 256 FILE` on macOS and Linux, `Get-FileHash FILE -Algorithm SHA256`
+in PowerShell).
+
+The builds are not signed:
+
+* **Windows**: unpack the zip and start `lbgpsdo-gui.exe`. If SmartScreen says
+  the program is unknown, choose *More info*, then *Run anyway*. The clock is a
+  standard USB HID device, no driver is needed.
+* **macOS**: unpack the zip and move `lbgpsdo.app` to Applications. The app is
+  not notarized: the first time, Control-click it, choose *Open* and confirm.
+* **Linux**: unpack the archive and run `./lbgpsdo-gui`. To use the clock
+  without root, install the udev rule that comes with it once:
+
+  ```
+  sudo cp 99-lbgpsdo.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules && sudo udevadm trigger
+  ```
+
+  The Linux builds are made on Ubuntu 22.04 and need glibc 2.35 or newer
+  (Ubuntu 22.04, Debian 12 and later).
+
+From source, the window needs Python 3.10 or newer with tkinter (Debian and
+Ubuntu: `sudo apt install python3-tk`) and a hidapi package as described in
+the README: `python3 lbgpsdo_gui.py`, or `lbgpsdo-gui` after
+`pip install`.
+
+What the window shows
+---------------------
+
+The **banner** sums up the state:
+
+| Banner | Meaning |
+|--------|---------|
+| Locked: PLL locked and the GPS receiver has a fix | The outputs are locked to a GPS steered reference |
+| PLL locked, but the GPS receiver has no fix | The outputs are stable but not steered by GPS (holdover) |
+| PLL unlocked | The outputs are not locked |
+| PLL locked, the clock reports no GPS lock | The receiver was not read yet, or does not answer |
+
+**Clock status** comes from the clock's status report every two seconds: PLL
+lock, the clock's own GPS flag, the loss count, the outputs, the drive level
+and the device details. The firmware is shown as the vendor numbers it (USB
+`bcdDevice` 0x0117 is firmware 1.17), together with the raw value.
+
+**GPS receiver** comes from the u-blox receiver itself: the window asks it
+for its version, antenna status, fix, satellites and clock accuracy when a
+clock is opened, when you press *Read receiver now*, and once a minute while
+*every minute* is ticked. This is what `lbgpsdo gps --poll` does; it changes
+no setting. *Accuracy* is the receiver's own estimate of its time and
+frequency error (UBX NAV-CLOCK), shown while it has a fix. The window never
+shows or logs the position.
+
+On some clocks the clock's own GPS flag says "unlocked" although the
+receiver has a fix and the output is steered by GPS (see "SAT unlocked
+although the receiver has a fix" in the README). The window then says so
+under the banner and goes by the receiver and the PLL.
+
+Changing settings
+-----------------
+
+*Change settings* holds what the clock has now. Edit the frequencies
+(`10 MHz`, `28.8 MHz`, `25000000` or `1000000/3` all work), switch outputs on
+or off, choose the drive level, or pick a preset, then press *Review and
+write…*:
+
+1. The window works out the PLL settings with the same solver as
+   `lbgpsdo compute`. It only does so when a frequency changed: switching an
+   output or changing the drive level never reprograms the PLL.
+2. A dialog lists every change. When the PLL changes it warns that the
+   outputs drop out until the PLL locks again, and radios clocked from it lose
+   lock for that time. *Cancel* is the default button.
+3. The current settings are saved to the backups folder, in the format of
+   `lbgpsdo backup`.
+4. If the clock's settings changed since you reviewed them (another program,
+   for example), nothing is written.
+5. The new settings are written and read back. A difference is reported
+   together with the backup file.
+
+The drive level applies to both outputs. The window shows the peak to peak
+voltage measured into 50 Ω on one LBE-1418 at 10 MHz. Terminate cables with
+50 Ω: an open cable swings much higher.
+
+Not every pair of frequencies is possible, because both outputs share the
+oscillator: 10 MHz together with 28.8 MHz, for example, has no exact
+solution, and the window says so.
+
+Backups and files
+-----------------
+
+Automatic backups go to `~/.config/lbgpsdo/backups` (on Windows
+`C:\Users\NAME\.config\lbgpsdo\backups`), or `$XDG_CONFIG_HOME/lbgpsdo/backups`,
+or the folder in `LBGPSDO_BACKUPS`. Each file is named after the clock's
+serial number and the time. *File > Open the backups folder* opens it.
+
+*File > Back up settings to a file…* saves the current settings anywhere.
+*File > Restore settings from a file…* loads a backup (from the window or from
+`lbgpsdo backup`) or a frequency preset, and writes it through the same review,
+backup and read-back steps. `lbgpsdo restore -i FILE` loads the same files.
+
+Presets are the ones of `lbgpsdo preset list`, including your own in
+`~/.config/lbgpsdo/presets`. A frequency preset fills in *Change settings*; a
+saved configuration goes straight to the review.
+
+Other commands
+--------------
+
+* *Clock > Blink the LED of output 1/2* lets the LED of an output that is on
+  blink for five seconds.
+* *Clock > Check the setup (doctor)* runs `lbgpsdo doctor` and shows the
+  result in the log: hidapi, udev rule, permissions and each clock.
+* *Clock > Run the self-test (read-only)* runs `lbgpsdo selftest` on the open
+  clock: status reports, settings read twice, frequency plan, a backup round
+  trip in a temporary file, PLL lock, receiver, antenna, fix, satellites and
+  the receiver's accuracy. Every check goes to the log, and a dialog sums up
+  failures and warnings. It writes nothing to the clock.
+* If the clock disappears (USB unplugged), the window says so and looks for it
+  again every few seconds.
+
+Trying it without hardware
+--------------------------
+
+*Clock > Simulated clock* switches to a simulated clock that answers like a
+real one, with in-memory settings. From the command line:
+
+```
+lbgpsdo-gui --simulate            # a normal clock
+lbgpsdo-gui --simulate ublox7     # its GPS flag says unlocked, the receiver has a fix
+lbgpsdo-gui --simulate nofix      # receiver without fix
+lbgpsdo-gui --simulate mini       # Mini, single output
+```
+
+The command line tool uses the simulation when the environment variable
+`LBGPSDO_SIMULATE` is set to one of these names (or a comma separated list of
+them, for several clocks):
+
+```
+LBGPSDO_SIMULATE=ublox7 lbgpsdo status
+LBGPSDO_SIMULATE=1 lbgpsdo compute -I -O --f1 10e6 --f2 27e6
+```
+
+Building the downloads
+----------------------
+
+The archives are built by the `build` jobs of `.github/workflows/ci.yml` on
+GitHub's runners for Windows, macOS and Linux, each on x64 and Arm64, with
+PyInstaller and the PyPI `hidapi` package. To build for your own computer:
+
+```
+python -m pip install -r packaging/requirements-build.txt
+python packaging/build.py --smoke-test
+```
+
+`--smoke-test` runs the packaged programs before archiving: the command line
+tool checks that hidapi loads, writes to and reads back from a simulated
+clock, and runs `status --receiver --check`, `selftest` and `gps --survey`
+there; `lbe142x` starts and lists devices with the real hidapi library; the
+window goes through status, receiver, the self-test, a frequency and level
+change, an output switch (which must not send a PLL command), a restore and a
+USB unplug, all on a simulated clock. On Linux run it under `xvfb-run -a` when
+there is no display.
+
+Publishing a release
+--------------------
+
+1. Set `__version__` in `lbgpsdo.py` (and `lbe142x.py`) and add
+   `docs/releases/vX.Y.Z.md`.
+2. Merge to `master` with a green *CI gate*.
+3. Run the *CI* workflow on `master` from the Actions tab with *publish*
+   ticked (or `gh workflow run ci.yml -f publish=true`).
+
+The publish job takes the six archives of that run, checks them, writes
+`SHA256SUMS` and copies without the version in the name, creates the tag and a
+draft release on the tested commit, uploads everything, checks the upload and
+then publishes the release.
