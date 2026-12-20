@@ -95,7 +95,7 @@ class FakeHid(object):
                 'manufacturer_string': "Leo Bodnar",
                 'product_string': "GPS Reference Clock",
                 'serial_number': "G%05d" % i,
-                'release_number': 0x0112,
+                'release_number': 0x0117,
             }
         # Unrelated device must be ignored.
         yield dict(path = b"/dev/hidraw9", vendor_id = 0x046d, product_id = 0xc52b,
@@ -246,7 +246,7 @@ def test_read_config_and_status(fake):
     with lbgpsdo.GPSDODevice.open() as d:
         info = d.info()
     assert dev.closed
-    assert info['usb_id'] == "1dd2:2210" and info['firmware'] == "1.18"
+    assert info['usb_id'] == "1dd2:2210" and info['firmware'] == "1.17"
     assert info['status'] == { 'loss_count': 1, 'sat_lock': False, 'pll_lock': True, 'locked': False }
     assert info['config']['nc1_ls'] == 24 and info['valid']
     assert "LBE-1418" in info['model']
@@ -736,11 +736,14 @@ def test_ubx_7_messages():
     assert summary['satellites']['used'] == 1 and summary['satellites']['cno_max'] == 41
 
 
-def test_cli_gps_poll(fake, capsys):
+def test_cli_gps_poll(fake, capsys, monkeypatch):
+    monkeypatch.setattr(lbgpsdo.GPSDODevice, "POLL_MIN_WAIT_S", 0)
     frames = in_frames(UBXParser.frame(0x0a, 0x09, mon_hw(antenna = 3))) + in_frames(nav_pvt()) + in_frames(svinfo(( 28, 0x0d, 41 )))
     dev = FakeHidDevice(status = 0x01, frames = frames)
     fake(( 0x2210, dev ))
-    rc, out, _ = run(capsys, "gps", "--poll", "-t", "0.2")
+    rc, out, _ = run(capsys, "gps", "--poll", "-t", "0.5")
     assert rc == 0 and "antenna: short, power on" in out and "sats  9" in out and "1 used" in out
     assert "messages: 3," in out
-    assert dev.sent == [ bytes([ 0, 8, c, i, 0, 0 ]) + bytes(54) for c, i in (( 0x0a, 4 ), ( 0x0a, 9 ), ( 1, 7 ), ( 1, 0x30 )) ]
+    # NAV-SVINFO was answered, so NAV-SAT is not asked for.
+    assert dev.sent == [ bytes([ 0, 8, c, i, 0, 0 ]) + bytes(54)
+                         for c, i in (( 0x0a, 4 ), ( 0x0a, 9 ), ( 1, 7 ), ( 1, 0x30 ), ( 1, 0x22 )) ]

@@ -297,8 +297,14 @@ def receiver_view(result):
         if hw['jamming'] not in ( "ok", "unknown" ):
             text += ", jamming %s" % hw['jamming']
         rows.append(( "Antenna", text ))
-    if view['fix_ok'] and summary.get('time_acc_ns') is not None:
-        rows.append(( "Time accuracy", "%d ns" % summary['time_acc_ns'] ))
+    report = lbgpsdo.receiver_report(result)
+    acc = []
+    if report.get('time_acc_ns') is not None:
+        acc.append("time ±%d ns" % report['time_acc_ns'])
+    if report.get('freq_acc_ppb') is not None:
+        acc.append("frequency ±%s ppb" % lbgpsdo._short_number(report['freq_acc_ppb']))
+    if acc:
+        rows.append(( "Accuracy", ", ".join(acc) + " (receiver's estimate)" ))
     pvt = messages.get("NAV-PVT")
     if pvt and pvt.get('utc_valid'):
         rows.append(( "UTC", pvt['utc'].replace("T", " ").rstrip("Z") ))
@@ -370,7 +376,7 @@ def write_backup(device, config, path = None, reason = None):
         'serial':   device.serial,
         'usb_id':   "%04x:%04x" % ( device.vid, device.pid ),
         'model':    device.model,
-        'firmware': "%d.%d" % ( device.version_major, device.version_minor ),
+        'firmware': device.firmware,
     }
     try:
         g = GPSDO()
@@ -460,7 +466,7 @@ class ClockSession(object):
             'model':    d.model,
             'product':  d.product,
             'usb_id':   "%04x:%04x" % ( d.vid, d.pid ),
-            'firmware': "%d.%d" % ( d.version_major, d.version_minor ),
+            'firmware': d.firmware,
             'bcd':      "0x%02x%02x" % ( d.version_major, d.version_minor ),
             'single':   self.single_output,
         }
@@ -810,6 +816,7 @@ class App(object):
         clockmenu.add_command(label = "Blink the LED of output 1", command = lambda: self.identify(GPSDO.OUTPUT1))
         clockmenu.add_command(label = "Blink the LED of output 2", command = lambda: self.identify(GPSDO.OUTPUT2))
         clockmenu.add_command(label = "Check the setup (doctor)", command = self.doctor)
+        clockmenu.add_command(label = "Run the self-test (read-only)", command = self.selftest)
         clockmenu.add_separator()
         self.simulate_var = tk.BooleanVar(value = bool(self.simulate))
         clockmenu.add_checkbutton(label = "Simulated clock (no hardware)", variable = self.simulate_var,
@@ -846,7 +853,7 @@ class App(object):
 
 
     def busy(self):
-        return bool(self.pending & { 'plan', 'write', 'open', 'scan', 'doctor', 'simulate', 'backup' })
+        return bool(self.pending & { 'plan', 'write', 'open', 'scan', 'doctor', 'simulate', 'backup', 'selftest' })
 
 
     def _set_banner(self, level, text, note = ""):
@@ -1336,6 +1343,32 @@ class App(object):
         self.submit('doctor', job)
 
 
+    def selftest(self):
+        if self.busy() or not self.session:
+            return
+        self.log("Self-test started: reads status, settings and the receiver; writes nothing.")
+        self.submit('selftest', lbgpsdo.selftest, self.session.device)
+
+
+    def _on_selftest(self, ok, value):
+        if not ok:
+            self.log("Self-test failed: %s" % error_text(value))
+            self.show_error("Self-test", error_text(value))
+            return
+        for c in value:
+            self.log("[%s] %s: %s" % ( c['status'].upper(), c['check'], c['detail'] ))
+        fails = [ c['check'] for c in value if c['status'] == "fail" ]
+        warns = [ c['check'] for c in value if c['status'] == "warn" ]
+        text = "%d checks: %d failed, %d warnings." % ( len(value), len(fails), len(warns) )
+        if fails or warns:
+            text += "\n\n" + "\n".join("%s: %s" % ( "Failed" if c in fails else "Warning", c ) for c in fails + warns)
+        text += "\n\nThe log shows every check."
+        if fails:
+            self.show_error("Self-test failed", text)
+        else:
+            self.show_info("Self-test passed", text)
+
+
     def _on_doctor(self, ok, value):
         if not ok:
             self.log("Doctor failed: %s" % error_text(value))
@@ -1393,8 +1426,8 @@ class App(object):
 
 class SmokeTest(object):
     """
-    Runs through status, receiver, a frequency and level change, a change
-    that must not touch the PLL, a restore and a USB unplug, against the
+    Runs through status, receiver, the self-test, a frequency and level
+    change, a change that must not touch the PLL, a restore and a USB unplug, against the
     simulated "ublox7" clock. Used by CI on every packaged build.
     """
 
@@ -1456,6 +1489,16 @@ class SmokeTest(object):
         self.check(level == "good" and note == FLAG_NOTE, "verdict %s, note %r" % ( level, note ))
         self.check(app.banner.cget("text").startswith("Locked"), "banner: %r" % app.banner.cget("text"))
 
+        yield "waiting for the editor before the self-test", editable
+        app.selftest()
+        def log():
+            return app.log_text.get("1.0", "end")
+
+        yield "running the self-test", lambda: 'selftest' not in app.pending and "Self-test passed" in log()
+        self.check("[OK] lock: locked" in log() and "[WARN] GPS flag" in log(), "self-test results missing from the log")
+        self.check(not [ c for c in self.clock().commands if c[1] != 8 ], "the self-test sent more than receiver polls")
+
+        yield "waiting for the editor after the self-test", editable
         app.freq_vars[2].set("27 MHz")
         app.level_var.set(app.level_choices[3])
         app.write_button.invoke()
@@ -1616,7 +1659,7 @@ def main(argv = None):
         if smoke.failed or not smoke.done:
             _say(sys.stderr, "smoke test FAILED: %s" % ( smoke.failed or "window closed early" ), report)
             return 1
-        _say(sys.stdout, "smoke test passed: status, receiver, frequency and level change, "
+        _say(sys.stdout, "smoke test passed: status, receiver, self-test, frequency and level change, "
                          "output switch without PLL change, restore, reconnect after unplug", report)
     return 0
 

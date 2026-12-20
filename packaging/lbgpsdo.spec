@@ -1,4 +1,5 @@
-# PyInstaller specification for the desktop app and the standalone CLI.
+# PyInstaller specification for the desktop app and the two standalone CLIs
+# (lbgpsdo, and lbe142x for the LBE-1420/1421/1423).
 # packaging/build.py runs it; see docs/desktop.md.
 
 import sys
@@ -29,6 +30,13 @@ cli = Analysis(
     [ str(root / "lbgpsdo.py") ],
     pathex = [ str(root) ],
     hiddenimports = hidden,
+    excludes = common_excludes + [ "tkinter", "_tkinter" ],
+)
+# lbe142x (LBE-1420/1421/1423) borrows the cython-hidapi adapter of lbgpsdo.
+lbe = Analysis(
+    [ str(root / "lbe142x.py") ],
+    pathex = [ str(root) ],
+    hiddenimports = hidden + [ "lbgpsdo" ],
     excludes = common_excludes + [ "tkinter", "_tkinter" ],
 )
 
@@ -67,4 +75,6 @@ else:
         console = False, upx = False, strip = strip, icon = icon if sys.platform == "win32" else None)
 
 EXE(PYZ(cli.pure), cli.scripts, cli.binaries, cli.datas, [], name = "lbgpsdo",
+    console = True, upx = False, strip = strip, icon = icon if sys.platform == "win32" else None)
+EXE(PYZ(lbe.pure), lbe.scripts, lbe.binaries, lbe.datas, [], name = "lbe142x",
     console = True, upx = False, strip = strip, icon = icon if sys.platform == "win32" else None)

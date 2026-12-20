@@ -4,8 +4,8 @@ Desktop app
 `lbgpsdo-gui` is a small window for the dual output GPS Reference Clock
 (LBE-1418 family, USB `1dd2:2210`) and the Mini GPS Reference Clock
 (`1dd2:2211`). It uses the same code as the `lbgpsdo` command line tool.
-The LBE-1420, LBE-1421 and LBE-1423 (`lbe142x.py`) are not supported by the
-window.
+The LBE-1420, LBE-1421 and LBE-1423 are not supported by the window; the
+command line tool `lbe142x` in the same download handles them.
 
 ![The window with a simulated clock: PLL locked, the receiver has a fix, the clock's own GPS flag says unlocked](../assets/screenshot.png)
 
@@ -14,8 +14,8 @@ Download
 
 Each [release](https://github.com/fantuz/lbgpsdo/releases/latest) has one
 archive per system. It holds the window (`lbgpsdo-gui`, on macOS
-`lbgpsdo.app`) and the command line tool `lbgpsdo`, and needs no Python
-installation.
+`lbgpsdo.app`) and the command line tools `lbgpsdo` and `lbe142x` (for the
+LBE-1420, LBE-1421 and LBE-1423), and needs no Python installation.
 
 | System | Archive |
 |--------|---------|
@@ -68,15 +68,16 @@ The **banner** sums up the state:
 
 **Clock status** comes from the clock's status report every two seconds: PLL
 lock, the clock's own GPS flag, the loss count, the outputs, the drive level
-and the device details. The firmware is shown as `lbgpsdo` decodes it
-together with the raw USB `bcdDevice` value (see
-[issue 5](https://github.com/fantuz/lbgpsdo/issues/5)).
+and the device details. The firmware is shown as the vendor numbers it (USB
+`bcdDevice` 0x0117 is firmware 1.17), together with the raw value.
 
 **GPS receiver** comes from the u-blox receiver itself: the window asks it
-for its version, antenna status, fix and satellites when a clock is opened,
-when you press *Read receiver now*, and once a minute while *every minute*
-is ticked. This is what `lbgpsdo gps --poll` does; it changes no setting.
-The window never shows or logs the position.
+for its version, antenna status, fix, satellites and clock accuracy when a
+clock is opened, when you press *Read receiver now*, and once a minute while
+*every minute* is ticked. This is what `lbgpsdo gps --poll` does; it changes
+no setting. *Accuracy* is the receiver's own estimate of its time and
+frequency error (UBX NAV-CLOCK), shown while it has a fix. The window never
+shows or logs the position.
 
 On some clocks the clock's own GPS flag says "unlocked" although the
 receiver has a fix and the output is steered by GPS (see "SAT unlocked
@@ -136,6 +137,11 @@ Other commands
   blink for five seconds.
 * *Clock > Check the setup (doctor)* runs `lbgpsdo doctor` and shows the
   result in the log: hidapi, udev rule, permissions and each clock.
+* *Clock > Run the self-test (read-only)* runs `lbgpsdo selftest` on the open
+  clock: status reports, settings read twice, frequency plan, a backup round
+  trip in a temporary file, PLL lock, receiver, antenna, fix, satellites and
+  the receiver's accuracy. Every check goes to the log, and a dialog sums up
+  failures and warnings. It writes nothing to the clock.
 * If the clock disappears (USB unplugged), the window says so and looks for it
   again every few seconds.
 

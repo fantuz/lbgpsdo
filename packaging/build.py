@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build the desktop app and the standalone CLI for this computer.
+Build the desktop app and the standalone CLIs for this computer.
 
     python -m pip install -r packaging/requirements-build.txt
     python packaging/build.py --smoke-test
@@ -49,14 +49,19 @@ def pyinstaller():
 
 
 def programs():
+    """
+    :returns: (bundle to ship, window program, lbgpsdo CLI, lbe142x CLI)
+    """
+
     out = DIST / "pyinstaller"
+    clis = ( out / ( "lbgpsdo" + EXE ), out / ( "lbe142x" + EXE ) )
     if SYSTEM == "macos":
         gui = out / "lbgpsdo.app"
-        return gui, gui / "Contents" / "MacOS" / "lbgpsdo-gui", out / "lbgpsdo"
-    return out / ( "lbgpsdo-gui" + EXE ), out / ( "lbgpsdo-gui" + EXE ), out / ( "lbgpsdo" + EXE )
+        return ( gui, gui / "Contents" / "MacOS" / "lbgpsdo-gui" ) + clis
+    return ( out / ( "lbgpsdo-gui" + EXE ), out / ( "lbgpsdo-gui" + EXE ) ) + clis
 
 
-def smoke_test(gui_exe, cli):
+def smoke_test(gui_exe, cli, lbe):
     work = Path(tempfile.mkdtemp(prefix = "lbgpsdo-build-smoke-"))
     env = dict(os.environ, LBGPSDO_BACKUPS = str(work / "backups"))
     env.pop("LBGPSDO_SIMULATE", None)
@@ -91,6 +96,24 @@ def smoke_test(gui_exe, cli):
     assert status[0]['status']['pll_lock'] and not status[0]['status']['sat_lock'], status
     gps = json.loads(cli_run("gps", "--poll", "--duration", "1", "--json", simulate = "ublox7"))
     assert gps['summary']['fix_ok'] and gps['summary']['satellites']['used'] == 9, gps['summary']
+    # The clock's flag says unlocked, the receiver has a fix: --receiver judges by the fix.
+    cli_run("status", "--check", simulate = "ublox7", expect = 3)
+    status = json.loads(cli_run("status", "--receiver", "--check", "--json", simulate = "ublox7"))
+    assert status[0]['status']['locked'] and status[0]['receiver']['fix_ok'], status
+    tests = json.loads(cli_run("selftest", "--json", simulate = "ublox7"))
+    checks = { c['check']: c['status'] for c in tests[0]['checks'] }
+    assert checks['lock'] == "ok" and checks['reference accuracy'] == "ok", checks
+    result = json.loads(cli_run("gps", "--survey", "1", "--interval", "0.5", "--json", simulate = "ublox7"))
+    assert result['summary']['samples'] == 3 and result['summary']['fix_percent'] == 100, result['summary']
+
+    # lbe142x: real hidapi through the adapter; no clock on a build machine.
+    print("+ lbe142x --version / list --json", flush = True)
+    r = subprocess.run([ str(lbe), "--version" ], env = env, capture_output = True, text = True, timeout = 120)
+    if r.returncode != 0 or r.stdout.split()[-1] != VERSION:
+        raise SystemExit("the packaged lbe142x does not start: %r %r" % ( r.stdout, r.stderr[-2000:] ))
+    r = subprocess.run([ str(lbe), "list", "--json" ], env = env, capture_output = True, text = True, timeout = 120)
+    if r.returncode != 0 or json.loads(r.stdout) != []:
+        raise SystemExit("lbe142x list failed in the packaged build: %r %r" % ( r.stdout, r.stderr[-2000:] ))
 
     report = work / "gui-smoke.txt"
     cmd = [ str(gui_exe), "--smoke-test", "--require-hidapi", "--smoke-report", str(report) ]
@@ -108,13 +131,13 @@ def _doctor(cli, env):
     return r.stdout
 
 
-def sizes(gui_exe, cli):
+def sizes(*exes):
     """
     Print the size of each program and its largest parts, to keep an eye on
     the download size.
     """
 
-    for exe in ( gui_exe, cli ):
+    for exe in exes:
         print("%s  %.1f MB" % ( exe.name, exe.stat().st_size / 1e6 ))
         if SYSTEM == "macos":
             continue
@@ -175,6 +198,10 @@ endorsed by Leo Bodnar Electronics.
 {start}
 
 The command line tool is `lbgpsdo{exe}`; run `lbgpsdo{exe} --help`.
+`lbgpsdo{exe} selftest` checks a clock without changing anything, and
+`lbgpsdo{exe} gps --survey 600` records the receiver's fix, satellites and
+signal levels for ten minutes. `lbe142x{exe}` is the same kind of tool for
+the newer LBE-1420, LBE-1421 and LBE-1423.
 
 Try it without hardware: Clock > Simulated clock in the window, or set the
 environment variable LBGPSDO_SIMULATE=1 for the command line tool.
@@ -199,7 +226,7 @@ START = {
 }
 
 
-def stage(gui, cli):
+def stage(gui, *clis):
     folder = DIST / NAME
     if folder.exists():
         shutil.rmtree(folder)
@@ -209,7 +236,8 @@ def stage(gui, cli):
         run([ "ditto", gui, folder / gui.name ])
     else:
         shutil.copy2(gui, folder / gui.name)
-    shutil.copy2(cli, folder / cli.name)
+    for cli in clis:
+        shutil.copy2(cli, folder / cli.name)
     if SYSTEM == "linux":
         shutil.copyfile(ROOT / "99-lbgpsdo.rules", folder / "99-lbgpsdo.rules")
     ( folder / "README.txt" ).write_text(README.format(version = VERSION, system = SYSTEM, arch = ARCH, exe = EXE,
@@ -240,11 +268,11 @@ def main():
         if path.exists():
             shutil.rmtree(path)
     pyinstaller()
-    bundle, gui_exe, cli = programs()
-    sizes(gui_exe, cli)
+    bundle, gui_exe, cli, lbe = programs()
+    sizes(gui_exe, cli, lbe)
     if args.smoke_test:
-        smoke_test(gui_exe, cli)
-    out = archive(stage(bundle, cli))
+        smoke_test(gui_exe, cli, lbe)
+    out = archive(stage(bundle, cli, lbe))
     print("%s  %.1f MB" % ( out, out.stat().st_size / 1e6 ))
 
 

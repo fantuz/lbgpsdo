@@ -193,6 +193,16 @@ def test_receiver_view_from_simulated_clock(sim):
     assert rows['Satellites'].startswith("9 used of 12 tracked")
     assert rows['Antenna'] == "OK, power on"
     assert rows['Receiver'] == "software 1.00 (59842), hardware 00040007"
+    assert rows['Accuracy'] == "time ±25 ns, frequency ±0.31 ppb (receiver's estimate)"
+
+
+def test_session_identity_shows_vendor_firmware_number(sim):
+    h = sim("ublox7")
+    s = session(h)
+    try:
+        assert s.identity['firmware'] == "1.17" and s.identity['bcd'] == "0x0117"
+    finally:
+        s.close()
 
 
 @pytest.mark.parametrize("status, fix, level", [
