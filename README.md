@@ -642,7 +642,8 @@ On such a clock, check `PLL locked` in `status` and the fix in `gps --poll`.
 
 After the cold start, the PLL stayed unlocked for almost 20 minutes although the
 fix had come back. Unplugging the clock and plugging it in again, with the antenna
-connected, locked it within 12 seconds.
+connected, locked it within 12 seconds. A 13 second gap while swapping antennas
+did not unlock it.
 
 #### Analyzing configurations
 
