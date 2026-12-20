@@ -23,6 +23,7 @@ test = ["pytest"]
 
 [project.scripts]
 lbgpsdo = "lbgpsdo:main"
+lbe142x = "lbe142x:main"
 
 [project.urls]
 Homepage = "https://github.com/fantuz/lbgpsdo"

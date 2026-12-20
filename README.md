@@ -9,7 +9,9 @@ devices. The provided tools support the following devices:
 |--------------|-------------|-----------------------------------------------------------------|
 | `lbgpsdo.py` | `1dd2:2210` | Classic dual output "GPS Reference Clock" (part LBE-1418), Si5328 PLL, 450 Hz to 800 MHz |
 | `lbgpsdo.py` | `1dd2:2211` | Classic "Mini GPS Reference Clock", single output               |
-| `lbe142x.py` | `1dd2:2444` | LBE-1421 GPSDO Locked Clock Source                              |
+| `lbe142x.py` | `1dd2:2443` | LBE-1420, single output up to 1.6 GHz                           |
+| `lbe142x.py` | `1dd2:2444` | LBE-1421 GPSDO Locked Clock Source, two outputs up to 1.4 GHz   |
+| `lbe142x.py` | `1dd2:226f` | LBE-1423, same protocol as the LBE-1421                         |
 
 Leo Bodnar sold the classic dual output unit as "Precision GPS Reference
 Clock", part number LBE-1418; it has been replaced by the LBE-1421. Run
@@ -63,6 +65,22 @@ your username to the group
 where `${USERNAME}` is your local username. Then you will need to re-login for
 the changes to be applied.
 
+The `doctor` command checks the whole chain and says what is missing: the
+hidapi library, the udev rule, the permissions of each device node, and
+whether each device answers and is locked. It exits with code 1 if a check
+failed.
+
+```
+$ ./lbgpsdo.py doctor
+[OK  ] python                       Python 3.12.3
+[OK  ] hidapi                       python 'hid' package and hidapi library loaded
+[OK  ] udev rule                    found /etc/udev/rules.d/99-lbgpsdo.rules
+[OK  ] device G42610 (/dev/hidraw0) GPS Reference Clock (dual output, LBE-1418 family), firmware 1.18, GPS locked, PLL locked, loss count 1, output 1 10000000 Hz, output 2 25000000 Hz
+```
+
+If a device can't be opened because of missing permissions, every command
+says so and points to the udev rule.
+
 Usage
 -----
 
@@ -70,13 +88,15 @@ The tools provide a set of subcommands for different tasks. Call them
 without specifying a subcommand to get a list of the available commands.
 
 ```
-$ ./lbgpsdo.py 
-usage: lbgpsdo.py [-h]
-                  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,pll,p}
-                  ...
+$ ./lbgpsdo.py --help
+usage: lbgpsdo.py [-h] [--version]
+                  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,pll,p} ...
+
+Configuration utility for Leo Bodnar GPS Reference Clocks (dual output
+LBE-1418 family and Mini).
 
 positional arguments:
-  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,pll,p}
+  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,pll,p}
     list (l)            List devices
     status (s)          Show lock status of a device
     detail (d)          Show details of a device
@@ -86,7 +106,12 @@ positional arguments:
     identify (i)        Identify output channel of a device
     analyze (a)         Analyze a configuration
     compute (c)         Compute PLL settings for output frequencies
-    gps (g)             Show GPS receiver data streamed by the device (experimental)
+    preset              List, show, apply or save named configurations
+    gps (g)             Show GPS receiver data streamed by the device
+                        (experimental)
+    monitor (M)         Log lock status over time, optionally as Prometheus
+                        metrics
+    doctor              Check hidapi, udev rule, permissions and devices
     pll (p)             Show PLL diagram
 
 options:
@@ -124,6 +149,7 @@ Device information
 VID, PID:     0x1dd2:0x2444
 Device:       /dev/hidraw1
 Product:      LBE-1421 GPSDO Locked Clock Source
+Model:        LBE-1421
 Manufacturer: Leo Bodnar Electronics
 S/N:          0C7BB80E7123
 Firmware:     1.9
@@ -141,6 +167,12 @@ Output 1:      10000000 Hz  level: NORMAL
 Output 2:      25000000 Hz  level: NORMAL
 ```
 
+The LBE-1420 has one output and doesn't report whether it is enabled.
+
+`detail --json` and `list --json` give the same as JSON. `status` prints one
+line per device; `status --check` exits with 0 if every device has GPS and
+PLL lock, 3 if not, and 1 if no device was found.
+
 #### Modify configuration
 
 You can alter the configuration of a device by means of the `modify` command.
@@ -153,25 +185,35 @@ to 25MHz.
 $ ./lbe142x.py modify --f1 10000000 --f2 25000000
 ```
 
+Without `--save` a frequency is temporary and lost at power off; with
+`--save` it is stored in flash. Frequencies are whole Hz (`10e6` is accepted)
+and checked against the model's range (1 Hz to 1.6 GHz on the LBE-1420, 1 Hz
+to 1.4 GHz on the LBE-1421/1423) before anything is sent. Settings that only
+exist on the LBE-1421/1423 (output 2, 1PPS) are refused on the LBE-1420.
+After the change the status is read back and the command fails if it doesn't
+match; `--no-verify` skips that.
+
 To see the available parameters use the help feature of the command.
 
 ```
 Configuration:
-  --f1 HZ            Output 1 frequency
-  --f2 HZ            Output 2 frequency
-  --save             Save frequency to flash memory
+  --f1 HZ            Output 1 frequency in Hz (e.g. 10000000 or 10e6)
+  --f2 HZ            Output 2 frequency in Hz (LBE-1421/1423)
+  --save             Save the frequencies to flash memory (default: temporary
+                     until power off)
   --pll              Set PLL mode
   --fll              Set FLL mode
   --enable1          Enable output 1
   --disable1         Disable output 1
-  --pps-enable       Enable PPS signal on output 1
-  --pps-disable      Enable PPS signal on output 1
+  --pps-enable       Enable PPS signal on output 1 (LBE-1421/1423)
+  --pps-disable      Disable PPS signal on output 1 (LBE-1421/1423)
   --level1-low       Output 1 drive low level
   --level1-normal    Output 1 drive normal level
   --enable2          Enable output 2
   --disable2         Disable output 2
   --level2-low       Output 2 drive low level
   --level2-normal    Output 2 drive normal level
+  --no-verify        Don't read the status back after the change
 ```
 
 #### Identify device
@@ -181,6 +223,24 @@ The `identify` command let the channels LEDs blink to identify the device.
 ```
 $ ./lbe142x.py identify
 ```
+
+#### GPS monitor and 1PPS timing
+
+The LBE-1421 and LBE-1423 also appear as a USB serial port (`/dev/ttyACM*`)
+which carries the NMEA output of the GPS receiver; the 1PPS signal drives the
+port's DCD line. `monitor` finds that port through sysfs (or take `--port`),
+and prints position, fix, satellites and the measured 1PPS interval once per
+second; `--json` prints one JSON object per line.
+
+```
+$ ./lbe142x.py monitor
+2026-12-20 12:35:19.00  3D     used  8/12  lat +47.376900 lon +8.541700 alt 450.2 m  PPS 10 edges, interval 1000.0 ms (min 999.0, max 1001.0)
+```
+
+The interval is measured with the computer's clock while polling the DCD
+line every 20 ms, so it shows whether the 1PPS is present and roughly
+regular. It is not a precision timing measurement. Access to the serial port
+needs the `dialout` group or the udev rule.
 
 ### Classic GPSDO
 
@@ -298,9 +358,10 @@ channel 2.
 $ ./lbgpsdo.py modify --nc1-ls 12 --disable-out2
 ```
 
-Add `--verify` to read the configuration back after writing it; the command
-fails if the device reports different values. `--verify` is also accepted by
-`restore`, `analyze` and `compute`.
+After writing, every command reads the configuration back and fails if the
+device reports different values. `--no-verify` skips that check. This applies
+to `modify`, `restore`, `analyze`, `compute` and `preset apply`. Commands are
+retried up to three times when the firmware answers with a transient error.
 
 To see the available parameters use the help feature of the command.
 
@@ -314,7 +375,7 @@ Configuration:
   --nc1-ls N            Output 1 divider factor (low speed)
   --nc2-ls N            Output 2 divider factor (low speed)
   --skew N              Output 2 clock skew
-  --bw MODE             Bandwith mode
+  --bw MODE             Bandwidth mode
   --enable-out1         Enable output 1
   --disable-out1        Disable output 1
   --enable-out2         Enable output 2
@@ -420,10 +481,13 @@ as `level_ma`), `freq` (every frequency of the plan as
 You can save the configuration of a device by means of the `backup` command.
 
 ```
-$ ./lbgpsdo.py backup --output save.json
+$ ./lbgpsdo.py backup --output-file save.json
 ```
 
-It will produce a JSON file containing the configuration.
+It will produce a JSON file containing the configuration. The file is only
+written once the configuration was read successfully, through a temporary
+file, so a failed backup never destroys an older one. `--output-file -`
+writes to stdout.
 
 ```
 {
@@ -442,13 +506,52 @@ It will produce a JSON file containing the configuration.
 }
 ```
 
-You can even modifiy the file yourself with a text editor.
+The file also holds a `meta` object with the serial number, model, firmware,
+output frequencies, time and tool version. It is for reference only;
+`restore` ignores it, apart from a note when the backup comes from another
+device.
+
+You can even modify the file yourself with a text editor. `restore` checks the
+types of all values (an integer must not be written as `true` or `"6000000"`)
+and validates the complete frequency plan before anything is sent.
 
 To restore the configuration use the `restore` command.
 
 ```
-$ ./lbgpsdo.py restore --input save.json
+$ ./lbgpsdo.py restore --input-file save.json
 ```
+
+#### Presets
+
+Presets are named configurations. Built-in presets name target frequencies,
+which `compute` turns into divider settings; saved presets hold a complete
+configuration like a backup.
+
+```
+$ ./lbgpsdo.py preset list
+10m          builtin  10 MHz on output 1 and 2 (common lab and SDR reference)
+10m-25m      builtin  10 MHz on output 1, 25 MHz on output 2
+10m-27m      builtin  10 MHz on output 1, 27 MHz on output 2
+1m           builtin  1 MHz on output 1 and 2
+25m          builtin  25 MHz on output 1 and 2
+27m          builtin  27 MHz on output 1 and 2
+28m8         builtin  28.8 MHz on output 1 and 2 (RTL-SDR clock)
+
+$ ./lbgpsdo.py preset show 10m-25m              # frequency plan, no device needed
+$ ./lbgpsdo.py preset apply 10m-25m -I -O        # write it to the device
+$ ./lbgpsdo.py preset save shack --description "10 MHz + 25 MHz, 16 mA"
+```
+
+`preset save` stores the current device configuration in
+`~/.config/lbgpsdo/presets/NAME.json` (or `$XDG_CONFIG_HOME`, or the directory
+in `$LBGPSDO_PRESETS`). A file there may also contain only target frequencies,
+for example `{"f1": 10000000, "f2": 27000000, "description": "..."}`. User
+presets override built-in presets of the same name. `preset apply` takes the
+same input and output options as `analyze`.
+
+Not every pair of frequencies can be produced at the same time, because both
+outputs share the oscillator and the N1_HS divider. 10 MHz together with
+28.8 MHz, for example, has no exact solution.
 
 #### Identify channels
 
@@ -473,10 +576,13 @@ $ ./lbgpsdo.py identify --out1 --seconds 3
 #### GPS receiver data (experimental)
 
 The `gps` command listens on the device's interrupt endpoint and decodes the
-u-blox UBX messages it carries: position and fix (NAV-PVT), satellites with
-signal strength (NAV-SAT), receiver clock bias and drift (NAV-CLOCK) and the
-receiver version (MON-VER). By default it only listens and sends nothing to
-the device.
+u-blox UBX messages it carries: position, fix and dilution of precision
+(NAV-PVT, NAV-STATUS, NAV-DOP), UTC time and its accuracy (NAV-TIMEUTC),
+satellites with signal strength and health (NAV-SAT), receiver clock bias and
+drift (NAV-CLOCK) and the receiver version (MON-VER). With `--json` the result
+includes a `summary` with satellites tracked and used per constellation and
+the mean signal level of the used ones. By default it only listens and sends
+nothing to the device.
 
 ```
 $ ./lbgpsdo.py gps --duration 5
@@ -550,6 +656,35 @@ an write to the same device.
 The `analyze` command is thus a more general version of the `modify`, `backup`
 and `restore` commands.
 
+#### Monitoring
+
+The `monitor` command samples all devices periodically and reports changes:
+GPS lock or PLL lock lost or regained, the loss counter going up, a changed
+output configuration, and a device being unplugged or coming back. It keeps
+running when the device disappears and picks it up again when it returns.
+
+```
+$ ./lbgpsdo.py monitor --interval 10
+2026-12-20T13:00:00Z G42610     device available
+2026-12-20T13:00:00Z G42610     SAT locked   PLL locked   loss 1  out1 10000000 Hz  out2 25000000 Hz
+2026-12-20T13:00:10Z G42610     GPS lock lost
+2026-12-20T13:00:10Z G42610     GPS loss count 1 -> 2
+...
+```
+
+`--changes-only` prints only the events, `--json` prints one JSON object per
+line, and `--count N` stops after N samples with exit code 0 if every device
+is locked (3 otherwise). For Prometheus, `--listen 127.0.0.1:9478` serves
+`/metrics` over HTTP and `--prometheus-file FILE` writes the same metrics
+for the node_exporter textfile collector. The metrics are `lbgpsdo_up`,
+`lbgpsdo_info`, `lbgpsdo_sat_locked`, `lbgpsdo_pll_locked`, `lbgpsdo_locked`,
+`lbgpsdo_loss_count`, `lbgpsdo_output_enabled`, `lbgpsdo_output_frequency_hz`,
+`lbgpsdo_lock_lost_total` and `lbgpsdo_last_sample_timestamp_seconds`, each
+labelled with the serial number.
+
+`contrib/lbgpsdo-monitor.service` runs the monitor as a systemd service, with
+lock changes in the journal and metrics on `127.0.0.1:9478`.
+
 #### Python API
 
 `lbgpsdo.py` is also an importable module (after `pip install`, or with the
@@ -605,11 +740,11 @@ fout2 = fosc / (N1_HS * NC2_LS)        = 450.000 Hz  ... 808.000 MHz
 
 ### Frequency Limit
 
-The datasheet specifies limits for the intermediate frequenciens. However it
-was reported, the clock performs well even outside this limits. The parameter
+The datasheet specifies limits for the intermediate frequencies. However it
+was reported, the clock performs well even outside these limits. The parameter
 `--ignore-freq-limits` skips the internal checks of these limits whenever a
 configuration is written to the device or exported into a file (commands
-`modify`, `backup`, `restore`, `analyze`). The limit violations are still shown
+`modify`, `backup`, `restore`, `analyze`, `compute`, `preset`). The limit violations are still shown
 in the diagnostic output.
 
 ### Hardware testing status
@@ -619,9 +754,15 @@ The tests in `tests/` run without hardware against an emulated device
 (`list`, `status`, `detail`, `modify`, `backup`, `restore`, `identify`,
 `analyze`) were developed by the upstream author against real devices; this
 fork changes their error handling and adds options, which still need a check
-on hardware. `compute` writes through the same code
-path as `modify`. The `gps` command, `--enable-stream` and `--version` have
-not been tried on real hardware with this tool yet.
+on hardware. `compute` and `preset apply` write through the same code path
+as `modify`. `monitor` and `doctor` only read. The `gps` command,
+`--enable-stream` and `--version` have not been tried on real hardware with
+this tool yet.
+
+`lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
+them on a real LBE-1421. The LBE-1420 and LBE-1423 support, the read-back
+check and `monitor` follow the lbe-142x project's protocol notes and are
+untested on hardware with this tool.
 
 Acknowledgements
 ----------------

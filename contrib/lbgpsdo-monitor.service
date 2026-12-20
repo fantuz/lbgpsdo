@@ -1,0 +1,37 @@
+# Monitor Leo Bodnar GPS Reference Clocks and export Prometheus metrics.
+#
+# Install:
+#   sudo cp contrib/lbgpsdo-monitor.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lbgpsdo-monitor
+#
+# Lock changes go to the journal:   journalctl -u lbgpsdo-monitor
+# Metrics:                          curl http://127.0.0.1:9478/metrics
+#
+# The service runs as a throwaway user in the "usb" group, which the udev
+# rule 99-lbgpsdo.rules gives access to the device. Adjust ExecStart if
+# lbgpsdo is not installed in /usr/local/bin (pip install puts it there
+# for a system-wide install).
+
+[Unit]
+Description=Leo Bodnar GPSDO lock monitor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/lbgpsdo monitor --interval 10 --changes-only --listen 127.0.0.1:9478
+# Alternative for the node_exporter textfile collector:
+# ExecStart=/usr/local/bin/lbgpsdo monitor --interval 10 --changes-only --prometheus-file /var/lib/prometheus/node-exporter/lbgpsdo.prom
+# ReadWritePaths=/var/lib/prometheus/node-exporter
+Restart=always
+RestartSec=10
+DynamicUser=yes
+SupplementaryGroups=usb
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

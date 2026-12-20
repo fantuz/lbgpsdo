@@ -227,7 +227,7 @@ def test_ubx_nav_sat_and_mon_ver():
     struct.pack_into("<BBBbhhI", sat, 8,  0, 12, 40, 55, 180, 0, 0x08)
     struct.pack_into("<BBBbhhI", sat, 20, 6, 3, 22, 10, 90, 0, 0)
     m = UBXParser.decode(0x01, 0x35, bytes(sat))
-    assert m['satellites'][0] == { 'gnss': "GPS", 'svid': 12, 'cno': 40, 'elev': 55, 'azim': 180, 'used': True }
+    assert m['satellites'][0] == { 'gnss': "GPS", 'svid': 12, 'cno': 40, 'elev': 55, 'azim': 180, 'used': True, 'quality': 0, 'healthy': False }
     assert m['satellites'][1]['gnss'] == "GLONASS" and not m['satellites'][1]['used']
 
     ver = b"ROM CORE 3.01 (107888)".ljust(30, b"\0") + b"00080000".ljust(10, b"\0") + b"PROTVER=18.00".ljust(30, b"\0")
@@ -374,3 +374,217 @@ def test_cli_no_hid(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "hid", None)
     rc, _, err = run(capsys, "list")
     assert rc == 1 and "hid" in err
+
+
+#
+# Second round: stability, presets, backups, monitor, doctor, GPS summary
+#
+
+class FlakyHidDevice(FakeHidDevice):
+    """ Fails the first `failures` transfers, like a busy firmware. """
+
+    def __init__(self, failures = 2, **kw):
+        super().__init__(**kw)
+        self.failures = failures
+
+    def _maybe_fail(self):
+        if self.failures:
+            self.failures -= 1
+            raise OSError("protocol error")
+
+    def get_feature_report(self, report_id, size):
+        self._maybe_fail()
+        return super().get_feature_report(report_id, size)
+
+    def send_feature_report(self, data):
+        self._maybe_fail()
+        return super().send_feature_report(data)
+
+
+@pytest.fixture
+def nosleep(monkeypatch):
+    monkeypatch.setattr(lbgpsdo.time, "sleep", lambda s: None)
+
+
+def test_transfer_retries(fake, nosleep):
+    fake(( 0x2210, FlakyHidDevice(failures = 2) ))
+    with lbgpsdo.GPSDODevice.open() as d:
+        assert d.read_config()['nc1_ls'] == 24
+
+
+def test_transfer_gives_up(fake, nosleep):
+    fake(( 0x2210, FlakyHidDevice(failures = 10) ))
+    with lbgpsdo.GPSDODevice.open() as d:
+        with pytest.raises(lbgpsdo.GPSDODeviceError) as e:
+            d.read_config()
+    assert "3 attempts" in str(e.value)
+
+
+@pytest.mark.parametrize("f1,f2", [ ( 800000000, None ), ( 808000000, None ), ( 710000000, 355000000 ) ])
+def test_top_of_range_needs_divider_one(f1, f2):
+    # Above fosc_max / (4 * 2) = 708.75 MHz only NC1_LS = 1 works.
+    r = GPSDO.solve(f1, f2)
+    assert r['nc1_ls'] == 1
+
+
+def test_builtin_presets_solve():
+    for name, p in lbgpsdo.PRESETS.items():
+        g = GPSDO()
+        lbgpsdo.apply_preset(g, p)
+        freq, err, flag = g.freqplan()
+        assert not flag, name
+        assert freq['fout1'] == p['f1']
+        assert freq['fout2'] == p.get('f2', p['f1'])
+
+
+def test_config_from_json_type_checks():
+    with pytest.raises(GPSDOConfigurationException) as e:
+        lbgpsdo.config_from_json({ 'n3': True, 'out1': 1, 'fin': "6000000" })
+    assert set(e.value.args[0]) == { 'n3', 'out1', 'fin' }
+    assert lbgpsdo.config_from_json({ 'n3': 3, 'meta': {}, 'junk': 1 }) == { 'n3': 3 }
+    with pytest.raises(GPSDOConfigurationException):
+        lbgpsdo.config_from_json([ 1, 2 ])
+
+
+def test_backup_restore_roundtrip(fake, nosleep, tmp_path, capsys):
+    dev = FakeHidDevice()
+    fake(( 0x2210, dev ))
+    path = tmp_path / "b.json"
+    rc, out, _ = run(capsys, "backup", "-o", str(path))
+    assert rc == 0
+    data = json.loads(path.read_text())
+    assert data['meta']['serial'] == "G00000" and data['meta']['fout1']['exact'] == "25000000/1"
+    assert data['nc1_ls'] == 24
+
+    # Change the device, restore the backup, read back is checked by default.
+    dev.state[13:16] = bytes([ 45, 0, 0 ])
+    rc, out, err = run(capsys, "restore", "-i", str(path), "--json")
+    res = json.loads(out)
+    assert rc == 0 and res['written'] and res['verified']
+    assert dev.state[13] == 23
+
+
+def test_backup_failure_keeps_old_file(fake, tmp_path, capsys):
+    path = tmp_path / "b.json"
+    path.write_text("old")
+    fake()
+    rc, _, _ = run(capsys, "backup", "-o", str(path))
+    assert rc == 1 and path.read_text() == "old"
+
+
+def test_restore_verify_mismatch(fake, nosleep, tmp_path, capsys):
+    class Stubborn(FakeHidDevice):
+        def send_feature_report(self, data):
+            self.sent.append(bytes(data))     # accepts but ignores commands
+    dev = Stubborn()
+    fake(( 0x2210, dev ))
+    rc, out, err = run(capsys, "compute", "-I", "-O", "--f1", "10e6")
+    assert rc == 1 and "Read back differs" in err
+    rc, out, err = run(capsys, "compute", "-I", "-O", "--f1", "10e6", "--no-verify")
+    assert rc == 0
+
+
+def test_user_presets(fake, nosleep, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("LBGPSDO_PRESETS", str(tmp_path))
+    fake(( 0x2210, FakeHidDevice() ))
+    rc, out, _ = run(capsys, "preset", "save", "mine", "--description", "factory")
+    assert rc == 0 and (tmp_path / "mine.json").exists()
+    rc, out, _ = run(capsys, "preset", "list", "--json")
+    presets = json.loads(out)
+    assert presets['mine']['description'] == "factory" and presets['10m']['source'] == "builtin"
+    rc, out, _ = run(capsys, "preset", "show", "mine", "--json")
+    assert json.loads(out)['freq']['fout1']['value'] == 25e6
+    rc, out, _ = run(capsys, "preset", "apply", "10m-25m", "-I", "-O", "--json")
+    res = json.loads(out)
+    assert rc == 0 and res['verified'] and res['freq']['fout2']['value'] == 25e6
+    rc, out, _ = run(capsys, "preset", "save", "../evil")
+    assert rc == 2
+
+
+def test_monitor_events_and_metrics(fake, nosleep):
+    dev = FakeHidDevice(status = 0x00, loss = 1)
+    fh = fake(( 0x2210, dev ))
+    m = lbgpsdo.Monitor()
+    samples, events = m.sample()
+    assert samples[0]['locked'] and [ e['event'] for e in events ] == [ "device_up" ]
+
+    dev.status, dev.loss = 0x01, 2
+    samples, events = m.sample()
+    assert { e['event'] for e in events } == { "sat_lock_lost", "loss_count_changed" }
+
+    fh.devices = []                                   # unplugged
+    samples, events = m.sample()
+    assert [ e['event'] for e in events ] == [ "device_down" ]
+    text = m.prometheus()
+    assert 'lbgpsdo_up{serial="G00000"} 0' in text
+    assert 'lbgpsdo_lock_lost_total{serial="G00000"} 1' in text
+
+    dev.status = 0x00
+    fh.devices = [ ( 0x2210, dev ) ]                  # plugged in again
+    samples, events = m.sample()
+    assert [ e['event'] for e in events ] == [ "device_up" ]
+    text = m.prometheus()
+    assert 'lbgpsdo_locked{serial="G00000"} 1' in text
+    assert 'lbgpsdo_output_frequency_hz{serial="G00000",output="1"} 25000000.0' in text
+    m.close()
+
+
+def test_monitor_cli(fake, nosleep, tmp_path, capsys):
+    fake(( 0x2210, FakeHidDevice(status = 0x00) ))
+    prom = tmp_path / "gpsdo.prom"
+    rc, out, _ = run(capsys, "monitor", "-n", "2", "-i", "0", "--json", "--prometheus-file", str(prom))
+    lines = [ json.loads(l) for l in out.splitlines() ]
+    assert rc == 0 and lines[0]['event'] == "device_up" and len(lines) == 3
+    assert "lbgpsdo_sat_locked" in prom.read_text()
+    fake(( 0x2210, FakeHidDevice(status = 0x02) ))
+    rc, out, _ = run(capsys, "monitor", "-n", "1", "-i", "0")
+    assert rc == 3 and "PLL UNLOCKED" in out
+
+
+def test_metrics_http(fake, nosleep):
+    import urllib.request
+    fake(( 0x2210, FakeHidDevice() ))
+    m = lbgpsdo.Monitor()
+    m.sample()
+    server = lbgpsdo._start_metrics_server("127.0.0.1:0", m)
+    try:
+        port = server.server_address[1]
+        body = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % port, timeout = 5).read().decode()
+        assert "lbgpsdo_up" in body
+    finally:
+        server.shutdown()
+        m.close()
+
+
+def test_doctor(fake, capsys, monkeypatch):
+    fake(( 0x2210, FakeHidDevice(status = 0x00) ))
+    monkeypatch.setattr(os, "access", lambda p, m: True)
+    rc, out, _ = run(capsys, "doctor", "--json")
+    checks = { c['check']: c for c in json.loads(out) }
+    assert checks['hidapi']['status'] == "ok"
+    dev = [ c for k, c in checks.items() if k.startswith("device") ][0]
+    assert dev['status'] == "ok" and "25000000 Hz" in dev['detail']
+    fake()
+    rc, out, _ = run(capsys, "doctor")
+    assert "no Leo Bodnar" in out
+
+
+def test_gps_summary():
+    sat = bytearray(8 + 24)
+    sat[5] = 2
+    struct.pack_into("<BBBbhhI", sat, 8,  0, 12, 40, 55, 180, 0, 0x08 | 0x10 | 7)
+    struct.pack_into("<BBBbhhI", sat, 20, 6, 3, 22, 10, 90, 0, 0)
+    msgs = UBXParser().feed(nav_pvt() + UBXParser.frame(0x01, 0x35, bytes(sat)))
+    summary = UBXParser.summary({ m['type']: m for m in msgs })
+    assert summary['fix'] == "3D" and summary['satellites']['used'] == 1
+    assert summary['satellites']['per_system'] == { 'GPS': { 'tracked': 1, 'used': 1 }, 'GLONASS': { 'tracked': 1, 'used': 0 } }
+    assert summary['satellites']['cno_used_mean'] == 40.0
+
+
+def test_ubx_timeutc_status_dop():
+    t = UBXParser.decode(0x01, 0x21, struct.pack("<IIiHBBBBBB", 5, 30, 123, 2026, 12, 20, 1, 2, 3, 0x07))
+    assert t['utc'] == "2026-12-20T01:02:03.000000123Z" and t['utc_valid'] and t['time_acc_ns'] == 30
+    s = UBXParser.decode(0x01, 0x03, struct.pack("<IBBBBII", 5, 3, 1, 0, 0, 31000, 99))
+    assert s['fix'] == "3D" and s['ttff_ms'] == 31000
+    d = UBXParser.decode(0x01, 0x04, struct.pack("<IHHHHHHH", 5, 250, 180, 120, 150, 90, 60, 70))
+    assert d['pdop'] == 1.8 and d['type'] == "NAV-DOP"
