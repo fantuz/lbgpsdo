@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lbgpsdo"
+dynamic = ["version"]
+description = "Configuration utility and Python API for Leo Bodnar GPS Reference Clocks (GPSDO)"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["COPYING.md"]
+authors = [ { name = "Mario Haustein" } ]
+requires-python = ">=3.10"
+dependencies = ["hid"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Ham Radio",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+lbgpsdo = "lbgpsdo:main"
+
+[project.urls]
+Homepage = "https://github.com/fantuz/lbgpsdo"
+Upstream = "https://github.com/hamarituc/lbgpsdo"
+
+[tool.setuptools]
+py-modules = ["lbgpsdo", "lbe142x"]
+
+[tool.setuptools.dynamic]
+version = { attr = "lbgpsdo.__version__" }
