@@ -180,10 +180,13 @@ python packaging/build.py --smoke-test
 ```
 
 `--smoke-test` runs the packaged programs before archiving: the command line
-tool checks that hidapi loads, then writes to and reads back from a simulated
-clock; the window goes through status, receiver, a frequency and level change,
-an output switch (which must not send a PLL command) and a restore, all on a
-simulated clock. On Linux run it under `xvfb-run -a` when there is no display.
+tool checks that hidapi loads, writes to and reads back from a simulated
+clock, and runs `status --receiver --check`, `selftest` and `gps --survey`
+there; `lbe142x` starts and lists devices with the real hidapi library; the
+window goes through status, receiver, the self-test, a frequency and level
+change, an output switch (which must not send a PLL command), a restore and a
+USB unplug, all on a simulated clock. On Linux run it under `xvfb-run -a` when
+there is no display.
 
 Publishing a release
 --------------------
