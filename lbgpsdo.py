@@ -1,4 +1,4 @@
-#!/bin/env python
+#!/usr/bin/env python3
 
 #
 # Configuration Utility für Leo Bodnar GPSDO
@@ -21,7 +21,6 @@
 
 import argparse
 from fractions import Fraction
-import hid
 import json
 import math
 import struct
@@ -29,12 +28,61 @@ import sys
 import time
 
 
+__version__ = "0.2.0"
 
-USBIDS = \
-[
-    ( 0x1dd2, 0x2210 ),
-    ( 0x1dd2, 0x2211 ),
-]
+
+# The HID library is only needed to talk to a real device. Importing it lazily
+# keeps the offline features (analyze, compute, pll) and the Python API usable
+# on machines without hidapi.
+hid = None
+
+def _hid():
+    global hid
+    if hid is None:
+        try:
+            import hid as _hidmodule
+        except ImportError as e:
+            raise GPSDODeviceError(
+                "The python 'hid' package (and the hidapi library) is required "
+                "to access a device: %s" % e)
+        hid = _hidmodule
+    return hid
+
+
+
+USB_VENDOR_ID = 0x1dd2
+
+# USB product IDs handled by this tool and the device they belong to.
+MODELS = \
+{
+    0x2210: "GPS Reference Clock (dual output, LBE-1418 family)",
+    0x2211: "Mini GPS Reference Clock (single output)",
+}
+
+USBIDS = [ ( USB_VENDOR_ID, pid ) for pid in MODELS ]
+
+
+
+class GPSDODeviceError(RuntimeError):
+    """
+    Exception raised when a device cannot be found, opened or accessed.
+    """
+
+
+
+class GPSDONotFound(GPSDODeviceError, ValueError):
+    """
+    Exception raised when no device or more than one device matches a filter.
+
+    It is also a `ValueError`, which is what earlier versions raised.
+    """
+
+
+
+class GPSDOTimeout(GPSDODeviceError):
+    """
+    Exception raised when the device didn't send a report in time.
+    """
 
 
 
@@ -51,6 +99,38 @@ class GPSDOConfigurationException(Exception):
         for attr, msg in self.args[0].items():
             result += "%-7s %s\n" % ( attr + ":", msg )
         return result
+
+
+
+def _to_fraction(value, name = 'value'):
+    """
+    Convert a frequency given as int, float, Fraction or string to a Fraction.
+
+    Strings may be integers, decimals, exponents ("10e6") or fractions
+    ("1000000/3"). Floats are converted through their shortest decimal
+    representation, so 10.7e6 becomes exactly 10700000.
+    """
+
+    try:
+        if isinstance(value, Fraction):
+            return value
+        if isinstance(value, float):
+            return Fraction(repr(value))
+        if isinstance(value, str):
+            return Fraction(value.strip())
+        return Fraction(value)
+    except (ValueError, ZeroDivisionError, TypeError):
+        raise GPSDOConfigurationException({ name: "Invalid frequency %r." % ( value, ) })
+
+
+def _fraction_json(value):
+    """
+    JSON representation of an exact value: { 'value': float, 'exact': "n/d" }.
+    """
+
+    if value is None:
+        return None
+    return { 'value': float(value), 'exact': "%d/%d" % ( value.numerator, value.denominator ) }
 
 
 
@@ -123,8 +203,8 @@ class GPSDO(object):
         ( 'n2_hs',  "Feedback divider N2_HS",                  4,            11, 0, "in the range of 4 to 11"          ),
         ( 'n2_ls',  "Feedback divider N2_LS",                  2,         2**20, 2, "in the range of 2 to 1048576"     ),
         ( 'n1_hs',  "Output common divider N1_HS",             4,            11, 0, "in the range of 4 to 11"          ),
-        ( 'nc1_ls', "Output 1 divider NC1_LS",                 2,         2**20, 1, "in the range of 1 to 1048576"     ),
-        ( 'nc2_ls', "Output 2 divider NC2_LS",                 2,         2**20, 1, "in the range of 1 to 1048576"     ),
+        ( 'nc1_ls', "Output 1 divider NC1_LS",                 1,         2**20, 1, "in the range of 1 to 1048576"     ),
+        ( 'nc2_ls', "Output 2 divider NC2_LS",                 1,         2**20, 1, "in the range of 1 to 1048576"     ),
         ( 'skew',   "SKEW",                                    0,           255, 0, "in the range of 0 to 255"         ),
         ( 'bw',     "BWSEL",                                   0,            15, 0, "in the range of 0 to 15"          ),
     ]
@@ -209,13 +289,15 @@ class GPSDO(object):
             if (vmin is not None and value < vmin) or \
                (vmax is not None and value > vmax):
                 errdict[attr] = "%s must be %s." % ( name, msg )
+                continue
 
+            # even == 1: value must be 1 or even, even == 2: value must be even
             if even and (value % 2):
-                if even == 1 and value != 1:
-                    errdict[attr] = "%s must be 1 or even." % name
-                    continue
-
-                errdict[attr] = "%s must be even." % name
+                if even == 1:
+                    if value != 1:
+                        errdict[attr] = "%s must be 1 or even." % name
+                else:
+                    errdict[attr] = "%s must be even." % name
                 continue
 
         if level is not None and (level < 0 or level > 3):
@@ -431,7 +513,7 @@ class GPSDO(object):
 
     def _format_phaseangle(self, value):
         if value is None:
-            None
+            return None
         else:
             return "%7.3f °" % (value * 360)
 
@@ -585,6 +667,245 @@ class GPSDO(object):
         return result
 
 
+    # Reference frequencies tried by `compute()` when none is given. The
+    # u-blox timepulse is derived from a 48 MHz clock, so integer fractions of
+    # 48 MHz come out without timepulse jitter. The list stays at or below the
+    # 10 MHz the MAX-M8Q datasheet specifies.
+    COMPUTE_FIN_CANDIDATES = [ 9600000, 8000000, 6000000, 4800000, 4000000, 3000000, 2400000, 2000000, 1600000, 1200000, 1000000 ]
+
+    # Upper bound of divider candidates examined by `compute()` per reference
+    # frequency. Keeps odd target frequencies from searching for minutes.
+    COMPUTE_MAX_CANDIDATES = 200000
+
+
+    @classmethod
+    def solve(cls, fout1, fout2 = None, fin = None, max_candidates = None):
+        """
+        Compute PLL divider settings for the requested output frequencies.
+
+        The search enumerates the output dividers N1_HS and NC1_LS which put
+        the oscillator frequency fosc into its allowed range, derives NC2_LS
+        for the second output and then picks N3, N2_HS and N2_LS so that
+        fosc = fin * N2_HS * N2_LS / N3 holds exactly. Among all exact
+        solutions the one with the highest phase detector frequency f3 is
+        chosen, as a higher f3 gives a lower PLL phase noise.
+
+        :param fout1: Output 1 frequency in Hz (int, Fraction or str like "1e7" or "1000000/3").
+        :param fout2: Output 2 frequency in Hz. If `None`, output 2 gets the
+                      same divider as output 1.
+        :param fin: GPS reference frequency in Hz, or a list of candidates.
+                    If `None`, `COMPUTE_FIN_CANDIDATES` are tried.
+        :param max_candidates: Search budget per reference frequency.
+
+        :raises: :class:`GPSDOConfigurationException`: No exact solution found.
+
+        :returns: Settings suitable for `update()` (keys fin, n3, n2_hs,
+                  n2_ls, n1_hs, nc1_ls, nc2_ls).
+        :rtype: dict
+        """
+
+        fout1 = _to_fraction(fout1, 'fout1')
+        fout2 = None if fout2 is None else _to_fraction(fout2, 'fout2')
+        if max_candidates is None:
+            max_candidates = cls.COMPUTE_MAX_CANDIDATES
+
+        errdict = {}
+        for attr, value in ( ( 'fout1', fout1 ), ( 'fout2', fout2 ) ):
+            if value is not None and not (cls.LIMIT_FOUT_MIN <= value <= cls.LIMIT_FOUT_MAX):
+                errdict[attr] = "%s must be in the range of 450 Hz to 808 MHz." % attr
+        if errdict:
+            raise GPSDOConfigurationException(errdict)
+
+        if fin is None:
+            fins = list(cls.COMPUTE_FIN_CANDIDATES)
+        elif isinstance(fin, (list, tuple)):
+            fins = list(fin)
+        else:
+            fins = [ fin ]
+
+        best = None
+        for f in fins:
+            if not isinstance(f, int) or not (cls.LIMIT_FIN_MIN <= f <= cls.LIMIT_FIN_MAX):
+                raise GPSDOConfigurationException({ 'fin': "GPS reference frequency must be an integer in the range of 10 kHz to 16 MHz." })
+            candidate = cls._solve_fin(fout1, fout2, f, max_candidates)
+            if candidate is None:
+                continue
+            # Prefer the highest f3. On a tie keep the earlier reference
+            # frequency, so the caller's order expresses a preference.
+            if best is None or candidate[0] > best[0]:
+                best = candidate
+
+        # Fallback when no jitter-free reference works: use a reference
+        # frequency which divides the requested output frequencies. The PLL
+        # still locks exactly, but the GPS timepulse may carry some jitter
+        # which the PLL loop filter has to clean up.
+        if best is None and fin is None:
+            for f in cls._divisor_fins(fout1, fout2):
+                candidate = cls._solve_fin(fout1, fout2, f, max_candidates)
+                if candidate is not None and (best is None or candidate[0] > best[0]):
+                    best = candidate
+
+        if best is None:
+            raise GPSDOConfigurationException({ 'fout1': "No exact divider settings found for the requested frequencies." })
+
+        return best[1]
+
+
+    @classmethod
+    def _divisor_fins(cls, fout1, fout2, limit = 12):
+        # Integer divisors of gcd(fout1, fout2) usable as reference frequency,
+        # largest first, at most `limit` of them.
+        values = [ v for v in ( fout1, fout2 ) if v is not None ]
+        if any(v.denominator != 1 for v in values):
+            return []
+        g = 0
+        for v in values:
+            g = math.gcd(g, v.numerator)
+
+        divisors = set()
+        i = 1
+        while i * i <= g:
+            if g % i == 0:
+                divisors.add(i)
+                divisors.add(g // i)
+            i += 1
+
+        fmax = min(cls.LIMIT_FIN_MAX, 10000000)
+        fins = sorted(( d for d in divisors if cls.LIMIT_FIN_MIN <= d <= fmax ), reverse = True)
+        return fins[:limit]
+
+
+    @classmethod
+    def _solve_fin(cls, fout1, fout2, fin, max_candidates):
+        f3_cap = min(Fraction(cls.LIMIT_F3_MAX), Fraction(fin))
+        best = None
+        examined = 0
+
+        # Output 2 divider must be an integer: NC2_LS = NC1_LS * fout1 / fout2.
+        ratio = Fraction(1) if fout2 is None else fout1 / fout2
+
+        for n1_hs in range(11, 3, -1):
+            lo = math.ceil(cls.LIMIT_FOSC_MIN / (fout1 * n1_hs))
+            hi = math.floor(cls.LIMIT_FOSC_MAX / (fout1 * n1_hs))
+            lo = max(lo, 1)
+            hi = min(hi, 2**20)
+
+            for nc1_ls in range(lo, hi + 1):
+                if nc1_ls != 1 and nc1_ls % 2:
+                    continue
+                nc2 = nc1_ls * ratio
+                if nc2.denominator != 1:
+                    continue
+                nc2_ls = nc2.numerator
+                if not (nc2_ls == 1 or (nc2_ls % 2 == 0 and 2 <= nc2_ls <= 2**20)):
+                    continue
+
+                examined += 1
+                if examined > max_candidates:
+                    return best
+
+                fosc = fout1 * n1_hs * nc1_ls
+                found = cls._solve_feedback(fosc, fin)
+                if found is None:
+                    continue
+
+                f3, n3, n2_hs, n2_ls = found
+                if best is None or f3 > best[0]:
+                    best = ( f3,
+                        {
+                            'fin':    fin,
+                            'n3':     n3,
+                            'n2_hs':  n2_hs,
+                            'n2_ls':  n2_ls,
+                            'n1_hs':  n1_hs,
+                            'nc1_ls': nc1_ls,
+                            'nc2_ls': nc2_ls,
+                        })
+                    if f3 >= f3_cap:
+                        return best
+
+        return best
+
+
+    @classmethod
+    def _solve_feedback(cls, fosc, fin):
+        # fosc / fin = N2_HS * N2_LS / N3 = p / q in lowest terms, so
+        # N3 = k * q and N2_HS * N2_LS = k * p for some integer k >= 1.
+        r = fosc / fin
+        if r.numerator <= 0:
+            return None
+        p, q = r.numerator, r.denominator
+
+        # f3 = fin / N3 must be at most LIMIT_F3_MAX: N3 >= fin / LIMIT_F3_MAX.
+        kmin = max(1, math.ceil(Fraction(fin, cls.LIMIT_F3_MAX) / q))
+        kmax = math.floor(Fraction(fin, cls.LIMIT_F3_MIN) / q)
+        kmax = min(kmax, (2**19) // q, (11 * 2**20) // p)
+
+        for k in range(kmin, kmax + 1):
+            n2 = k * p
+            for n2_hs in range(11, 3, -1):
+                if n2 % n2_hs:
+                    continue
+                n2_ls = n2 // n2_hs
+                if n2_ls % 2 == 0 and 2 <= n2_ls <= 2**20:
+                    return ( Fraction(fin, k * q), k * q, n2_hs, n2_ls )
+
+        return None
+
+
+    def compute(self, fout1, fout2 = None, fin = None, **kwargs):
+        """
+        Compute and apply divider settings for the requested frequencies.
+
+        See `solve()` for the parameters. The output enable flags, drive
+        level, skew and loop bandwidth are left unchanged.
+
+        :returns: The applied settings.
+        :rtype: dict
+        """
+
+        result = self.solve(fout1, fout2, fin, **kwargs)
+        self.update(**result)
+        return result
+
+
+    def plan(self):
+        """
+        Returns configuration, frequency plan and errors as plain data.
+
+        Frequencies are given in Hz as float, exact values as a "num/den"
+        string. The result can be serialised with `json.dumps()`.
+
+        :returns: Configuration and frequency plan
+        :rtype: dict
+        """
+
+        freq, errdict, errflag = self.freqplan()
+
+        return \
+        {
+            'config':
+            {
+                'out1':     self.out1,
+                'out2':     self.out2,
+                'level':    self.level,
+                'level_ma': ( self.level + 1 ) * 8 if self.level is not None else None,
+                'fin':      self.fin,
+                'n3':       self.n3,
+                'n2_hs':    self.n2_hs,
+                'n2_ls':    self.n2_ls,
+                'n1_hs':    self.n1_hs,
+                'nc1_ls':   self.nc1_ls,
+                'nc2_ls':   self.nc2_ls,
+                'skew':     self.skew,
+                'bw':       self.bw,
+            },
+            'freq':   { k: _fraction_json(v) for k, v in freq.items() },
+            'errors': { k: v for k, v in errdict.items() if v is not None },
+            'valid':  not errflag,
+        }
+
+
     def plltext(self):
         """
         Returns a PLL diagram.
@@ -632,6 +953,160 @@ class GPSDO(object):
 
 
 
+class UBXParser(object):
+    """
+    Incremental parser for the u-blox UBX byte stream.
+
+    Feed raw bytes with `feed()`. Complete messages with a valid checksum
+    are decoded and returned. NAV-PVT, NAV-SAT, NAV-CLOCK and MON-VER are
+    decoded into dictionaries, all other messages are returned with their
+    raw payload. Garbage and padding bytes between messages are skipped.
+    """
+
+    SYNC = b"\xb5\x62"
+    MAX_PAYLOAD = 1024
+
+    GNSS_NAMES = { 0: "GPS", 1: "SBAS", 2: "Galileo", 3: "BeiDou", 4: "IMES", 5: "QZSS", 6: "GLONASS", 7: "NavIC" }
+    FIX_NAMES  = { 0: "no fix", 1: "dead reckoning", 2: "2D", 3: "3D", 4: "GNSS + dead reckoning", 5: "time only" }
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.stats = { 'messages': 0, 'checksum_errors': 0, 'skipped_bytes': 0 }
+
+
+    @staticmethod
+    def checksum(data):
+        """
+        Fletcher-8 checksum over class, id, length and payload.
+        """
+
+        a = b = 0
+        for c in data:
+            a = (a + c) & 0xff
+            b = (b + a) & 0xff
+        return bytes([ a, b ])
+
+
+    @classmethod
+    def frame(cls, msg_class, msg_id, payload = b""):
+        """
+        Build a complete UBX message including sync bytes and checksum.
+        """
+
+        body = struct.pack("<BBH", msg_class, msg_id, len(payload)) + bytes(payload)
+        return cls.SYNC + body + cls.checksum(body)
+
+
+    def feed(self, data):
+        """
+        Append bytes and return the list of decoded messages.
+        """
+
+        self.buffer.extend(data)
+        messages = []
+        buf = self.buffer
+
+        while True:
+            start = buf.find(self.SYNC)
+            if start < 0:
+                # Keep a trailing 0xb5, it might be the start of a sync.
+                keep = 1 if buf[-1:] == b"\xb5" else 0
+                self.stats['skipped_bytes'] += len(buf) - keep
+                del buf[:len(buf) - keep]
+                break
+            if start:
+                self.stats['skipped_bytes'] += start
+                del buf[:start]
+            if len(buf) < 6:
+                break
+            length = struct.unpack("<H", buf[4:6])[0]
+            if length > self.MAX_PAYLOAD:
+                self.stats['skipped_bytes'] += 1
+                del buf[:1]
+                continue
+            total = 8 + length
+            if len(buf) < total:
+                break
+            if self.checksum(buf[2:6 + length]) != bytes(buf[6 + length:total]):
+                self.stats['checksum_errors'] += 1
+                del buf[:1]
+                continue
+            messages.append(self.decode(buf[2], buf[3], bytes(buf[6:6 + length])))
+            self.stats['messages'] += 1
+            del buf[:total]
+
+        return messages
+
+
+    @classmethod
+    def decode(cls, msg_class, msg_id, payload):
+        """
+        Decode a single UBX message payload into a dictionary.
+        """
+
+        if msg_class == 0x01 and msg_id == 0x07 and len(payload) >= 92:
+            ( itow, year, month, day, hour, minute, second, valid, tacc, nano,
+              fixtype, flags, flags2, numsv, lon, lat, height, hmsl, hacc, vacc ) = \
+                struct.unpack("<IHBBBBBBIiBBBBiiiiII", payload[0:48])
+            return \
+            {
+                'type':       "NAV-PVT",
+                'itow_ms':    itow,
+                'utc':        "%04d-%02d-%02dT%02d:%02d:%02dZ" % ( year, month, day, hour, minute, second ),
+                'utc_valid':  bool(valid & 0x03 == 0x03),
+                'time_acc_ns': tacc,
+                'fix_type':   fixtype,
+                'fix':        cls.FIX_NAMES.get(fixtype, "unknown"),
+                'fix_ok':     bool(flags & 0x01),
+                'num_sv':     numsv,
+                'lat':        lat * 1e-7,
+                'lon':        lon * 1e-7,
+                'height_m':   height / 1000,
+                'alt_msl_m':  hmsl / 1000,
+                'h_acc_m':    hacc / 1000,
+                'v_acc_m':    vacc / 1000,
+            }
+
+        if msg_class == 0x01 and msg_id == 0x35 and len(payload) >= 8:
+            num = payload[5]
+            sats = []
+            for i in range(num):
+                o = 8 + 12 * i
+                if o + 12 > len(payload):
+                    break
+                gnss, svid, cno, elev, azim, prres, flags = struct.unpack("<BBBbhhI", payload[o:o + 12])
+                sats.append(
+                {
+                    'gnss':   cls.GNSS_NAMES.get(gnss, str(gnss)),
+                    'svid':   svid,
+                    'cno':    cno,
+                    'elev':   elev,
+                    'azim':   azim,
+                    'used':   bool(flags & 0x08),
+                })
+            return { 'type': "NAV-SAT", 'itow_ms': struct.unpack("<I", payload[0:4])[0], 'satellites': sats }
+
+        if msg_class == 0x01 and msg_id == 0x22 and len(payload) >= 20:
+            itow, bias, drift, tacc, facc = struct.unpack("<IiiII", payload[0:20])
+            return \
+            {
+                'type':            "NAV-CLOCK",
+                'itow_ms':         itow,
+                'clock_bias_ns':   bias,
+                'clock_drift_nsps': drift,
+                'time_acc_ns':     tacc,
+                'freq_acc_psps':   facc,
+            }
+
+        if msg_class == 0x0a and msg_id == 0x04 and len(payload) >= 40:
+            text = lambda b: b.split(b"\0", 1)[0].decode('ascii', 'replace').strip()
+            ext = [ text(payload[o:o + 30]) for o in range(40, len(payload) - 29, 30) ]
+            return { 'type': "MON-VER", 'sw_version': text(payload[0:30]), 'hw_version': text(payload[30:40]), 'extensions': ext }
+
+        return { 'type': "UBX-%02X-%02X" % ( msg_class, msg_id ), 'payload': payload.hex() }
+
+
+
 class GPSDODevice(GPSDO):
     """
     GPSDO device bound to an USB device.
@@ -655,7 +1130,7 @@ class GPSDODevice(GPSDO):
         :rtype: list of dict
         """
 
-        for d in hid.enumerate():
+        for d in _hid().enumerate():
             if ( d['vendor_id'], d['product_id'] ) in USBIDS:
                 yield d
 
@@ -672,11 +1147,14 @@ class GPSDODevice(GPSDO):
         :param serial: Serial Number of the device
         :type serial: str | None
         :param device: Device path
-        :type device: bytes | None
+        :type device: str | bytes | None
 
         :returns: USB device information descriptors
         :rtype: list of dict
         """
+
+        if isinstance(device, str):
+            device = device.encode()
 
         for d in cls.enumerate():
             if serial is not None and serial != d['serial_number']:
@@ -708,9 +1186,9 @@ class GPSDODevice(GPSDO):
 
         ds = list(cls.filter(serial = serial, device = device))
         if len(ds) == 0:
-            raise ValueError("No GPSDO device found")
+            raise GPSDONotFound("No GPSDO device found")
         elif len(ds) > 1:
-            raise ValueError("More than one GPSDO device found. Please specifiy device path or serial number.")
+            raise GPSDONotFound("More than one GPSDO device found. Please specify device path or serial number.")
 
         return cls(ds[0])
 
@@ -764,15 +1242,46 @@ class GPSDODevice(GPSDO):
         self.version_major = (dinfo['release_number'] & 0xff00) >> 8
         self.version_minor =  dinfo['release_number'] & 0x00ff
 
-        self.device = hid.Device(path = dinfo['path'])
+        self.model         =  MODELS.get(self.pid, "unknown")
+        self.loss_count    =  None
+        self.sat_lock      =  None
+        self.pll_lock      =  None
+
+        try:
+            self.device = _hid().Device(path = dinfo['path'])
+        except Exception as e:
+            raise GPSDODeviceError(
+                "Cannot open %s: %s (check the udev rule and your group "
+                "membership, see README)" % ( self.path, e ))
+
+
+    def close(self):
+        """
+        Close the device. The instance cannot be used afterwards.
+        """
+
+        if self.device is not None:
+            self.device.close()
+            self.device = None
+
+
+    def __enter__(self):
+        return self
+
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
 
     def __del__(self):
-        if self.device is not None:
-            self.device.close()
+        self.close()
 
 
-    def read_status(self):
+    # Default time to wait for a status report from the interrupt endpoint.
+    STATUS_TIMEOUT_MS = 2000
+
+    def read_status(self, timeout_ms = None):
         """
         Read status information from the device.
 
@@ -780,11 +1289,26 @@ class GPSDODevice(GPSDO):
         corresponding status attributes of the instance are updated.
         Furthermore the current status is returned as a dictionary.
 
+        The device sends its status on the interrupt endpoint. If no report
+        arrives within `timeout_ms` milliseconds (default
+        `STATUS_TIMEOUT_MS`), :class:`GPSDOTimeout` is raised instead of
+        blocking forever.
+
+        :param timeout_ms: Time to wait for a report in milliseconds.
+        :type timeout_ms: int | None
+
+        :raises: :class:`GPSDOTimeout`: No report received in time.
+
         :returns: Status
         :rtype: dict
         """
 
-        buf = self.device.read(2)
+        if timeout_ms is None:
+            timeout_ms = self.STATUS_TIMEOUT_MS
+
+        buf = self.device.read(64, timeout_ms)
+        if not buf or len(buf) < 2:
+            raise GPSDOTimeout("No status report from %s within %d ms" % ( self.path, timeout_ms ))
 
         result = {}
         result['loss_count'] = self.loss_count = buf[0]
@@ -973,6 +1497,163 @@ class GPSDODevice(GPSDO):
         self.device.send_feature_report(bytes(buf))
 
 
+    def info(self, status = True, config = True):
+        """
+        Returns device identity, status and configuration as plain data.
+
+        Reads status and configuration from the device first. The result can
+        be serialised with `json.dumps()` and is meant for monitoring tools.
+
+        :param status: Read and include the lock status.
+        :type status: bool
+        :param config: Read and include configuration and frequency plan.
+        :type config: bool
+
+        :returns: Device information
+        :rtype: dict
+        """
+
+        result = \
+        {
+            'vid':          self.vid,
+            'pid':          self.pid,
+            'usb_id':       "%04x:%04x" % ( self.vid, self.pid ),
+            'model':        self.model,
+            'path':         self.path,
+            'product':      self.product,
+            'manufacturer': self.manufacturer,
+            'serial':       self.serial,
+            'firmware':     "%d.%d" % ( self.version_major, self.version_minor ),
+        }
+
+        if status:
+            st = self.read_status()
+            result['status'] = dict(st, locked = bool(st['sat_lock'] and st['pll_lock']))
+
+        if config:
+            self.read_config()
+            result.update(self.plan())
+
+        return result
+
+
+    # Opcodes the LBE-Mini firmware uses to stream GPS data on the interrupt
+    # endpoint. Documented by the lbe-142x project from USB captures of the
+    # vendor tool (https://github.com/bvernoux/lbe-142x, MIT licence). Not
+    # verified on the dual output GPS Reference Clock.
+    _COMMAND_UBX_WRAP   = 0x08
+    _COMMAND_NAV_STREAM = 0x0a
+
+    # Interrupt report flag: bytes 2.. of this report carry UBX stream data.
+    _STATUS_UBX_DATA = 0x80
+
+
+    def enable_gps_stream(self):
+        """
+        Ask the device to stream UBX NAV-PVT, NAV-SAT and NAV-CLOCK messages.
+
+        EXPERIMENTAL: the command sequence was observed on the LBE-Mini
+        (USB id 1dd2:2211). Whether the dual output GPS Reference Clock
+        (1dd2:2210) understands it is unknown.
+        """
+
+        def command(op, payload):
+            buf = 60 * [ 0 ]
+            buf[0] = 0 # Report ID must be zero
+            buf[1] = op
+            buf[2:2 + len(payload)] = payload
+            self.device.send_feature_report(bytes(buf))
+            time.sleep(0.01)
+
+        command(self._COMMAND_NAV_STREAM, [ 0x04 ])
+        for _ in range(2):
+            try:
+                self.device.get_feature_report(9, 60)
+            except Exception:
+                pass
+
+        # UBX CFG-MSG (class 0x06, id 0x01, 8 byte payload) for NAV-SAT,
+        # NAV-CLOCK and NAV-PVT. The firmware adds sync bytes and checksum.
+        for msg_id, rate in ( ( 0x35, 0x14 ), ( 0x22, 0x14 ), ( 0x07, 0x0a ) ):
+            command(self._COMMAND_UBX_WRAP, [ 0x06, 0x01, 0x08, 0x00, 0x01, msg_id, rate ])
+
+
+    def poll_gps_version(self):
+        """
+        Request UBX MON-VER (receiver software and hardware version).
+
+        EXPERIMENTAL, see `enable_gps_stream()`. The answer arrives through
+        `read_gps()`.
+        """
+
+        buf = 60 * [ 0 ]
+        buf[0] = 0
+        buf[1] = self._COMMAND_UBX_WRAP
+        buf[2:6] = [ 0x0a, 0x04, 0x00, 0x00 ]
+        self.device.send_feature_report(bytes(buf))
+
+
+    def read_gps(self, duration = 3.0, callback = None):
+        """
+        Collect UBX messages from the interrupt endpoint.
+
+        Listens for `duration` seconds (forever if `None`) and decodes UBX
+        messages the device sends. Nothing is sent to the device. Each
+        interrupt report also updates the lock status attributes.
+
+        If `callback` is given, it is called with every decoded message.
+
+        :returns: Latest message of each type plus parser statistics.
+        :rtype: dict
+        """
+
+        parser = UBXParser()
+        latest = {}
+        reports = 0
+        ubx_reports = 0
+        deadline = None if duration is None else time.monotonic() + duration
+
+        while deadline is None or time.monotonic() < deadline:
+            buf = self.device.read(64, 200)
+            if not buf or len(buf) < 2:
+                continue
+            reports += 1
+            self.loss_count = buf[0]
+            self.sat_lock = not bool(buf[1] & 0x01)
+            self.pll_lock = not bool(buf[1] & 0x02)
+            if not (buf[1] & self._STATUS_UBX_DATA):
+                continue
+            ubx_reports += 1
+            for msg in parser.feed(bytes(buf[2:])):
+                latest[msg['type']] = msg
+                if callback is not None:
+                    callback(msg)
+
+        return \
+        {
+            'status':
+            {
+                'loss_count': self.loss_count,
+                'sat_lock':   self.sat_lock,
+                'pll_lock':   self.pll_lock,
+            },
+            'messages': latest,
+            'stats':    dict(parser.stats, reports = reports, ubx_reports = ubx_reports),
+        }
+
+
+    def verify(self):
+        """
+        Compare the device configuration with the instance configuration.
+
+        :returns: Settings which differ, mapped to (instance, device) values.
+        :rtype: dict
+        """
+
+        device = self.read_config(update = False)
+        return { k: ( getattr(self, k), v ) for k, v in device.items() if getattr(self, k) != v }
+
+
     def infotext(self, show_status = True, *args, **kwargs):
         """
         Returns current device status and configuration as formatted text.
@@ -996,6 +1677,7 @@ class GPSDODevice(GPSDO):
             result += "VID, PID:     0x%04x:0x%04x\n" % ( self.vid, self.pid )
             result += "Device:       %s\n"            % self.path
             result += "Product:      %s\n"            % self.product
+            result += "Model:        %s\n"            % self.model
             result += "Manufacturer: %s\n"            % self.manufacturer
             result += "S/N:          %s\n"            % self.serial
             result += "Firmware:     %d.%d\n"         % ( self.version_major, self.version_minor )
@@ -1021,93 +1703,161 @@ class GPSDODevice(GPSDO):
 #
 # Command Callbacks
 #
+# Every command returns the process exit code. Errors are raised as
+# exceptions and turned into messages (or JSON) by `main()`.
+#
+
+def _emit_json(data):
+    json.dump(data, sys.stdout, indent = 2, sort_keys = False)
+    sys.stdout.write("\n")
+
+
+def _write_device(d, args):
+    """
+    Write configuration to the device unless --pretend is given.
+
+    Returns a dict describing what happened, for JSON output.
+    """
+
+    result = { 'written': False }
+    if getattr(args, 'pretend', False):
+        return result
+
+    d.write(ignore_freq_limits = args.ignore_freq_limits)
+    result['written'] = True
+
+    if getattr(args, 'verify', False):
+        # Give the device time to apply the new settings before reading back.
+        time.sleep(0.1)
+        diff = d.verify()
+        result['verified'] = not diff
+        result['mismatch'] = { k: { 'expected': a, 'device': b } for k, ( a, b ) in diff.items() }
+        if diff:
+            raise GPSDODeviceError("Read back differs from written configuration: %s" %
+                ", ".join("%s expected %s, device has %s" % ( k, a, b ) for k, ( a, b ) in diff.items()))
+
+    return result
+
 
 def command_list(args):
+    devices = []
     for d in GPSDODevice.enumerate():
-        sys.stdout.write("%04x:%04x %-16s  %s  %s\n" % \
-            (
-                d['vendor_id'],
-                d['product_id'],
-                d['path'].decode(),
-                d['serial_number'],
-                d['product_string'],
-            ))
+        devices.append(
+        {
+            'usb_id':  "%04x:%04x" % ( d['vendor_id'], d['product_id'] ),
+            'path':    d['path'].decode(),
+            'serial':  d['serial_number'],
+            'product': d['product_string'],
+            'model':   MODELS.get(d['product_id'], "unknown"),
+        })
+
+    if args.json:
+        _emit_json(devices)
+        return 0
+
+    for d in devices:
+        sys.stdout.write("%s %-16s  %s  %s\n" % ( d['usb_id'], d['path'], d['serial'], d['product'] ))
+    return 0
 
 
 def command_status(args):
+    infos = []
     for d in GPSDODevice.openall(serial = args.serial, device = args.device):
-        d.read_status()
-        sys.stdout.write("%-8s  %s: SAT %-8s  PLL %-8s  Loss: %d\n" % \
-            (
-                d.serial,
-                d.path,
-                "locked" if d.sat_lock else "unlocked",
-                "locked" if d.pll_lock else "unlocked",
-                d.loss_count,
-            ))
+        with d:
+            infos.append(d.info(config = False))
+
+    if args.json:
+        _emit_json(infos)
+    else:
+        for i in infos:
+            st = i['status']
+            sys.stdout.write("%-8s  %s: SAT %-8s  PLL %-8s  Loss: %d\n" % \
+                (
+                    i['serial'],
+                    i['path'],
+                    "locked" if st['sat_lock'] else "unlocked",
+                    "locked" if st['pll_lock'] else "unlocked",
+                    st['loss_count'],
+                ))
+
+    if args.check:
+        # Exit code for monitoring: 0 all locked, 3 a device is not locked,
+        # 1 no device found.
+        if not infos:
+            return 1
+        return 0 if all(i['status']['locked'] for i in infos) else 3
+    return 0
 
 
 def command_detail(args):
     first = True
+    infos = []
     for d in GPSDODevice.openall(serial = args.serial, device = args.device):
-        d.read()
-        if first:
-            first = False
-        else:
-            sys.stdout.write("\n\n")
-        sys.stdout.write(d.infotext())
+        with d:
+            if args.json:
+                infos.append(d.info())
+                continue
+            d.read()
+            if first:
+                first = False
+            else:
+                sys.stdout.write("\n\n")
+            sys.stdout.write(d.infotext())
+
+    if args.json:
+        _emit_json(infos)
+    return 0
 
 
 def command_modify(args):
-    d = GPSDODevice.open(serial = args.serial, device = args.device)
-
-    try:
+    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
         d.read()
         d.update(**parser_get_config(args))
-        sys.stdout.write(d.infotext(show_status = args.show_status, show_freq = args.show_freq))
-        if not args.pretend:
-            d.write(ignore_freq_limits = args.ignore_freq_limits)
-    except GPSDOConfigurationException as e:
-        sys.stdout.write("Parameter error:\n")
-        sys.stdout.write(e.errortext())
+        if not args.json:
+            sys.stdout.write(d.infotext(show_status = args.show_status, show_freq = args.show_freq))
+        result = _write_device(d, args)
+        if args.json:
+            _emit_json(dict(d.plan(), **result))
+    return 0
 
 
 def command_backup(args):
-    d = GPSDODevice.open(serial = args.serial, device = args.device)
-
-    try:
+    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
         d.read()
         sys.stdout.write(d.infotext(show_status = args.show_status, show_freq = args.show_freq))
         json.dump(d.asdict(ignore_freq_limits = args.ignore_freq_limits),
                   args.output_file, indent = 2)
-    except GPSDOConfigurationException as e:
-        sys.stdout.write("Parameter error:\n")
-        sys.stdout.write(e.errortext())
+    return 0
 
 
 def command_restore(args):
-    d = GPSDODevice.open(serial = args.serial, device = args.device)
-
-    try:
+    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
         d.update(**json.load(args.input_file))
-        sys.stdout.write(d.infotext(show_status = False, show_freq = args.show_freq))
-        if not args.pretend:
-            d.write(ignore_freq_limits = args.ignore_freq_limits)
-    except GPSDOConfigurationException as e:
-        sys.stdout.write("Parameter error:\n")
-        sys.stdout.write(e.errortext())
+        if not args.json:
+            sys.stdout.write(d.infotext(show_status = False, show_freq = args.show_freq))
+        result = _write_device(d, args)
+        if args.json:
+            _emit_json(dict(d.plan(), **result))
+    return 0
 
 
 def command_identify(args):
-    d = GPSDODevice.open(serial = args.serial, device = args.device)
-    d.identify(args.out)
+    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+        d.identify(args.out)
+        if args.seconds:
+            time.sleep(args.seconds)
+            d.identify(0)
+    return 0
 
 
-def command_analyze(args):
-    if args.input_device or args.output_device:
-        d = GPSDODevice.open(serial = args.serial, device = args.device)
-    else:
-        d = GPSDO()
+def _analyze_like(args, apply):
+    """
+    Shared flow of `analyze` and `compute`: load the configuration from a
+    device or file, change it with `apply(d)`, show it and store it.
+    """
+
+    use_device = args.input_device or args.output_device
+    d = GPSDODevice.open(serial = args.serial, device = args.device) if use_device else GPSDO()
 
     try:
         if args.input_device:
@@ -1115,22 +1865,102 @@ def command_analyze(args):
         elif args.input_file:
             d.update(**json.load(args.input_file))
 
-        d.update(**parser_get_config(args))
-        sys.stdout.write(d.infotext(show_status = False))
+        extra = apply(d) or {}
 
+        if not args.json:
+            sys.stdout.write(d.infotext(show_status = False))
+
+        result = { 'written': False }
         if args.output_device:
-            d.write(ignore_freq_limits = args.ignore_freq_limits)
-        elif args.output_file:
+            result = _write_device(d, args)
+        elif args.output_file and not getattr(args, 'pretend', False):
             json.dump(d.asdict(ignore_freq_limits = args.ignore_freq_limits),
                       args.output_file, indent = 2)
-            
-    except GPSDOConfigurationException as e:
-        sys.stdout.write("Parameter error:\n")
-        sys.stdout.write(e.errortext())
+            result['file'] = args.output_file.name
+
+        if args.json:
+            _emit_json(dict(d.plan(), **extra, **result))
+
+        return 0 if d.freqplan(ignore_freq_limits = args.ignore_freq_limits)[2] is False else 2
+    finally:
+        if use_device:
+            d.close()
+
+
+def command_analyze(args):
+    return _analyze_like(args, lambda d: d.update(**parser_get_config(args)))
+
+
+def command_compute(args):
+    def apply(d):
+        fin = args.fin if args.fin is not None else (d.fin if args.keep_fin else None)
+        if args.keep_fin and fin is None:
+            raise GPSDOConfigurationException({ 'fin': "--keep-fin needs a configuration loaded with -I or -i." })
+        d.compute(args.f1, args.f2, fin = fin)
+        d.update(out1 = True)
+        if args.f2 is not None:
+            d.update(out2 = True)
+        if args.level is not None:
+            d.update(level = GPSDO.LEVEL_VALUE[args.level])
+        return {}
+
+    return _analyze_like(args, apply)
+
+
+def command_gps(args):
+    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+        if args.enable_stream:
+            if d.pid != 0x2211 and not args.force:
+                raise GPSDODeviceError(
+                    "--enable-stream is only known to work on the LBE-Mini "
+                    "(1dd2:2211). Add --force to try it on this %s." % d.model)
+            d.enable_gps_stream()
+        if args.version:
+            if d.pid != 0x2211 and not args.force:
+                raise GPSDODeviceError("--version needs --force on this %s." % d.model)
+            d.poll_gps_version()
+
+        def show(msg):
+            if args.json:
+                sys.stdout.write(json.dumps(msg) + "\n")
+            else:
+                sys.stdout.write(_format_ubx(msg))
+            sys.stdout.flush()
+
+        duration = None if args.follow else args.duration
+        result = d.read_gps(duration = duration, callback = show if (args.follow or not args.json) else None)
+
+        if args.json and not args.follow:
+            _emit_json(result)
+        elif not args.json:
+            st = result['stats']
+            sys.stdout.write("Reports: %d, with UBX data: %d, messages: %d, checksum errors: %d\n" % \
+                ( st['reports'], st['ubx_reports'], st['messages'], st['checksum_errors'] ))
+            if st['reports'] and not st['ubx_reports']:
+                sys.stdout.write("The device sent no GPS data. See README (gps command) about --enable-stream.\n")
+    return 0
+
+
+def _format_ubx(msg):
+    t = msg['type']
+    if t == "NAV-PVT":
+        return "%s  %-8s sats %2d  lat %+.6f  lon %+.6f  alt %.1f m  tAcc %d ns\n" % \
+            ( msg['utc'], msg['fix'], msg['num_sv'], msg['lat'], msg['lon'], msg['alt_msl_m'], msg['time_acc_ns'] )
+    if t == "NAV-SAT":
+        used = sum(1 for s in msg['satellites'] if s['used'])
+        best = sorted(( s['cno'] for s in msg['satellites'] ), reverse = True)[:4]
+        return "satellites: %d tracked, %d used, best C/N0 %s dBHz\n" % ( len(msg['satellites']), used, best )
+    if t == "NAV-CLOCK":
+        return "receiver clock: bias %d ns  drift %d ns/s  tAcc %d ns  fAcc %d ps/s\n" % \
+            ( msg['clock_bias_ns'], msg['clock_drift_nsps'], msg['time_acc_ns'], msg['freq_acc_psps'] )
+    if t == "MON-VER":
+        return "u-blox receiver: SW %s  HW %s  %s\n" % ( msg['sw_version'], msg['hw_version'], " | ".join(msg['extensions']) )
+    return "%s (%d bytes)\n" % ( t, len(msg.get('payload', "")) // 2 )
 
 
 def command_pll(args):
     sys.stdout.write(GPSDO().plltext())
+    return 0
 
 
 
@@ -1286,14 +2116,14 @@ def parser_add_config(p):
         dest = 'out2',
         action = 'store_const',
         const = True,
-        help = "Enable output 1")
+        help = "Enable output 2")
 
     parser_config.add_argument(
         '--disable-out2',
         dest = 'out2',
         action = 'store_const',
         const = False,
-        help = "Disable output 1")
+        help = "Disable output 2")
 
     parser_config.add_argument(
         '--level',
@@ -1347,134 +2177,269 @@ def parser_get_config(args):
     return result
 
 
+def parser_add_json(p):
+    p.add_argument(
+        '-j', '--json',
+        dest = 'json',
+        action = 'store_true',
+        help = "Write machine readable JSON to stdout")
+
+
+def parser_add_verify(p):
+    p.add_argument(
+        '--verify',
+        dest = 'verify',
+        action = 'store_true',
+        help = "Read the configuration back after writing and fail if it differs")
+
+
 #
 # Command Line Parser Definition
 #
 
-parser = argparse.ArgumentParser()
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description = "Configuration utility for Leo Bodnar GPS Reference Clocks "
+                      "(dual output LBE-1418 family and Mini).")
 
-subparsers = parser.add_subparsers()
+    parser.add_argument(
+        '--version',
+        action = 'version',
+        version = "%(prog)s " + __version__)
 
-
-parser_list = subparsers.add_parser(
-    'list',
-    aliases = [ 'l' ],
-    help = "List devices")
-
-parser_list.set_defaults(func = command_list)
-
-
-parser_status = subparsers.add_parser(
-    'status',
-    aliases = [ 's' ],
-    help = "Show lock status of a device")
-
-parser_add_device(parser_status)
-parser_status.set_defaults(func = command_status)
+    subparsers = parser.add_subparsers()
 
 
-parser_detail = subparsers.add_parser(
-    'detail',
-    aliases = [ 'd' ],
-    help = "Show details of a device")
+    parser_list = subparsers.add_parser(
+        'list',
+        aliases = [ 'l' ],
+        help = "List devices")
 
-parser_add_device(parser_detail)
-parser_detail.set_defaults(func = command_detail)
-
-
-parser_modify = subparsers.add_parser(
-    'modify',
-    aliases = [ 'm' ],
-    help = "Change configuration of a single device")
-
-parser_add_device(parser_modify)
-parser_add_pretend(parser_modify)
-parser_add_show_status(parser_modify)
-parser_add_show_freq(parser_modify)
-parser_add_config(parser_modify)
-parser_add_ignore_freq_limits(parser_modify)
-parser_modify.set_defaults(func = command_modify)
+    parser_add_json(parser_list)
+    parser_list.set_defaults(func = command_list)
 
 
-parser_backup = subparsers.add_parser(
-    'backup',
-    aliases = [ 'b' ],
-    help = "Save configuration of a device")
+    parser_status = subparsers.add_parser(
+        'status',
+        aliases = [ 's' ],
+        help = "Show lock status of a device")
 
-parser_add_device(parser_backup)
-parser_add_show_status(parser_backup)
-parser_add_show_freq(parser_backup)
-parser_add_ignore_freq_limits(parser_backup)
-parser_add_output(parser_backup, required = True)
-parser_backup.set_defaults(func = command_backup)
-
-
-parser_restore = subparsers.add_parser(
-    'restore',
-    aliases = [ 'r' ],
-    help = "Restore configuration of a device")
-
-parser_add_device(parser_restore)
-parser_add_pretend(parser_restore)
-parser_add_show_freq(parser_restore)
-parser_add_ignore_freq_limits(parser_restore)
-parser_add_input(parser_restore, required = True)
-parser_restore.set_defaults(func = command_restore)
+    parser_add_device(parser_status)
+    parser_add_json(parser_status)
+    parser_status.add_argument(
+        '--check',
+        action = 'store_true',
+        help = "Exit with code 3 unless every device has SAT and PLL lock (1 if no device)")
+    parser_status.set_defaults(func = command_status)
 
 
-parser_identify = subparsers.add_parser(
-    'identify',
-    aliases = [ 'i' ],
-    help = "Identify output channel of a device")
+    parser_detail = subparsers.add_parser(
+        'detail',
+        aliases = [ 'd' ],
+        help = "Show details of a device")
 
-parser_add_device(parser_identify)
-
-parser_identify_output = parser_identify.add_mutually_exclusive_group(required = True)
-
-parser_identify_output.add_argument(
-    '--off',
-    dest = 'out',
-    action = 'store_const',
-    const = 0,
-    help = "Disable Identification")
-
-parser_identify_output.add_argument(
-    '--out1',
-    dest = 'out',
-    action = 'store_const',
-    const = GPSDODevice.OUTPUT1,
-    help = "Channel 1")
-
-parser_identify_output.add_argument(
-    '--out2',
-    dest = 'out',
-    action = 'store_const',
-    const = GPSDODevice.OUTPUT2,
-    help = "Channel 2")
-
-parser_identify.set_defaults(func = command_identify)
+    parser_add_device(parser_detail)
+    parser_add_json(parser_detail)
+    parser_detail.set_defaults(func = command_detail)
 
 
-parser_analyze = subparsers.add_parser(
-    'analyze',
-    aliases = [ 'a' ],
-    help = "Analyze a configuration")
+    parser_modify = subparsers.add_parser(
+        'modify',
+        aliases = [ 'm' ],
+        help = "Change configuration of a single device")
 
-parser_add_device(parser_analyze)
-parser_add_multiinput(parser_analyze)
-parser_add_multioutput(parser_analyze)
-parser_add_config(parser_analyze)
-parser_add_ignore_freq_limits(parser_analyze)
-parser_analyze.set_defaults(func = command_analyze)
+    parser_add_device(parser_modify)
+    parser_add_pretend(parser_modify)
+    parser_add_show_status(parser_modify)
+    parser_add_show_freq(parser_modify)
+    parser_add_config(parser_modify)
+    parser_add_ignore_freq_limits(parser_modify)
+    parser_add_verify(parser_modify)
+    parser_add_json(parser_modify)
+    parser_modify.set_defaults(func = command_modify)
 
 
-parser_pll = subparsers.add_parser(
-    'pll',
-    aliases = [ 'p' ],
-    help = "Show PLL diagram")
+    parser_backup = subparsers.add_parser(
+        'backup',
+        aliases = [ 'b' ],
+        help = "Save configuration of a device")
 
-parser_add_config(parser_pll)
-parser_pll.set_defaults(func = command_pll)
+    parser_add_device(parser_backup)
+    parser_add_show_status(parser_backup)
+    parser_add_show_freq(parser_backup)
+    parser_add_ignore_freq_limits(parser_backup)
+    parser_add_output(parser_backup, required = True)
+    parser_backup.set_defaults(func = command_backup, json = False)
+
+
+    parser_restore = subparsers.add_parser(
+        'restore',
+        aliases = [ 'r' ],
+        help = "Restore configuration of a device")
+
+    parser_add_device(parser_restore)
+    parser_add_pretend(parser_restore)
+    parser_add_show_freq(parser_restore)
+    parser_add_ignore_freq_limits(parser_restore)
+    parser_add_input(parser_restore, required = True)
+    parser_add_verify(parser_restore)
+    parser_add_json(parser_restore)
+    parser_restore.set_defaults(func = command_restore)
+
+
+    parser_identify = subparsers.add_parser(
+        'identify',
+        aliases = [ 'i' ],
+        help = "Identify output channel of a device")
+
+    parser_add_device(parser_identify)
+
+    parser_identify_output = parser_identify.add_mutually_exclusive_group(required = True)
+
+    parser_identify_output.add_argument(
+        '--off',
+        dest = 'out',
+        action = 'store_const',
+        const = 0,
+        help = "Disable Identification")
+
+    parser_identify_output.add_argument(
+        '--out1',
+        dest = 'out',
+        action = 'store_const',
+        const = GPSDODevice.OUTPUT1,
+        help = "Channel 1")
+
+    parser_identify_output.add_argument(
+        '--out2',
+        dest = 'out',
+        action = 'store_const',
+        const = GPSDODevice.OUTPUT2,
+        help = "Channel 2")
+
+    parser_identify.add_argument(
+        '--seconds',
+        type = float,
+        metavar = 'S',
+        help = "Blink for S seconds, then stop (default: keep blinking until --off)")
+
+    parser_identify.set_defaults(func = command_identify, json = False)
+
+
+    parser_analyze = subparsers.add_parser(
+        'analyze',
+        aliases = [ 'a' ],
+        help = "Analyze a configuration")
+
+    parser_add_device(parser_analyze)
+    parser_add_multiinput(parser_analyze)
+    parser_add_multioutput(parser_analyze)
+    parser_add_config(parser_analyze)
+    parser_add_ignore_freq_limits(parser_analyze)
+    parser_add_verify(parser_analyze)
+    parser_add_json(parser_analyze)
+    parser_analyze.set_defaults(func = command_analyze)
+
+
+    parser_compute = subparsers.add_parser(
+        'compute',
+        aliases = [ 'c' ],
+        help = "Compute PLL settings for output frequencies")
+
+    parser_add_device(parser_compute)
+    parser_add_multiinput(parser_compute)
+    parser_add_multioutput(parser_compute)
+
+    parser_compute_freq = parser_compute.add_argument_group(
+        title = "Frequencies")
+
+    parser_compute_freq.add_argument(
+        '--f1',
+        required = True,
+        metavar = 'HZ',
+        help = "Output 1 frequency in Hz (e.g. 10000000, 10e6 or 1000000/3)")
+
+    parser_compute_freq.add_argument(
+        '--f2',
+        metavar = 'HZ',
+        help = "Output 2 frequency in Hz (default: same divider as output 1)")
+
+    parser_compute_freq.add_argument(
+        '--fin',
+        type = int,
+        metavar = 'HZ',
+        help = "Use this GPS reference frequency instead of searching one")
+
+    parser_compute_freq.add_argument(
+        '--keep-fin',
+        action = 'store_true',
+        help = "Keep the reference frequency of the loaded configuration")
+
+    parser_compute_freq.add_argument(
+        '--level',
+        dest = 'level',
+        metavar = 'CURRENT',
+        type = int,
+        choices = [ 8, 16, 24, 32 ],
+        help = "Output drive level in mA")
+
+    parser_add_pretend(parser_compute)
+    parser_add_ignore_freq_limits(parser_compute)
+    parser_add_verify(parser_compute)
+    parser_add_json(parser_compute)
+    parser_compute.set_defaults(func = command_compute)
+
+
+    parser_gps = subparsers.add_parser(
+        'gps',
+        aliases = [ 'g' ],
+        help = "Show GPS receiver data streamed by the device (experimental)")
+
+    parser_add_device(parser_gps)
+    parser_add_json(parser_gps)
+
+    parser_gps.add_argument(
+        '-t', '--duration',
+        type = float,
+        default = 3.0,
+        metavar = 'S',
+        help = "Listen for S seconds (default 3)")
+
+    parser_gps.add_argument(
+        '-f', '--follow',
+        action = 'store_true',
+        help = "Listen until interrupted, one line (or JSON object) per message")
+
+    parser_gps.add_argument(
+        '--enable-stream',
+        action = 'store_true',
+        help = "Ask the device to stream NAV-PVT, NAV-SAT and NAV-CLOCK first (LBE-Mini command set)")
+
+    parser_gps.add_argument(
+        '--version',
+        dest = 'version',
+        action = 'store_true',
+        help = "Request the u-blox receiver version (UBX MON-VER)")
+
+    parser_gps.add_argument(
+        '--force',
+        action = 'store_true',
+        help = "Allow --enable-stream and --version on devices where they are untested")
+
+    parser_gps.set_defaults(func = command_gps)
+
+
+    parser_pll = subparsers.add_parser(
+        'pll',
+        aliases = [ 'p' ],
+        help = "Show PLL diagram")
+
+    parser_pll.set_defaults(func = command_pll, json = False)
+
+    return parser
+
+
+parser = build_parser()
 
 
 
@@ -1482,9 +2447,32 @@ parser_pll.set_defaults(func = command_pll)
 # Here we go.
 #
 
-if __name__ == '__main__':
-    args = parser.parse_args()
-    if 'func' in args:
-        args.func(args)
-    else:
+def main(argv = None):
+    args = parser.parse_args(argv)
+    if 'func' not in args:
         parser.print_help()
+        return 0
+
+    json_mode = getattr(args, 'json', False)
+
+    try:
+        return args.func(args)
+    except GPSDOConfigurationException as e:
+        if json_mode:
+            _emit_json({ 'ok': False, 'error': "Parameter error", 'errors': e.args[0] })
+        else:
+            sys.stdout.write("Parameter error:\n")
+            sys.stdout.write(e.errortext())
+        return 2
+    except GPSDODeviceError as e:
+        if json_mode:
+            _emit_json({ 'ok': False, 'error': str(e) })
+        else:
+            sys.stderr.write("Error: %s\n" % e)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())

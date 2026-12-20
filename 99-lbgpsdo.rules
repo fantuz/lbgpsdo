@@ -1,4 +1,12 @@
-KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2210", GROUP="usb"
-KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2211", GROUP="usb"
-KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2443", GROUP="usb"
-KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444", GROUP="usb"
+# Leo Bodnar GPS Reference Clocks (vendor 1dd2).
+#   2210  GPS Reference Clock, dual output (LBE-1418 family)  lbgpsdo.py
+#   2211  Mini GPS Reference Clock                            lbgpsdo.py
+#   2443  LBE-1420                                             lbe142x.py (not yet)
+#   2444  LBE-1421                                             lbe142x.py
+#
+# Members of the "usb" group get access. TAG+="uaccess" also gives the user
+# logged in at the console access without any group membership.
+KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2210", GROUP="usb", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2211", GROUP="usb", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2443", GROUP="usb", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444", GROUP="usb", MODE="0660", TAG+="uaccess"

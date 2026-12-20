@@ -1,21 +1,38 @@
 Leo Bodnar GPSDO Configuration Utility
 ======================================
 
-This project provides a set of command line utilities to calculate, analyze,
-retrieve and update the configuration of Leo Bodnar GPSDO devices. The provided
-tools support the following devices:
+This project provides a set of command line utilities and a Python API to
+calculate, analyze, retrieve and update the configuration of Leo Bodnar GPSDO
+devices. The provided tools support the following devices:
 
- * `lbgpsdo.py`
-   * Classic Leo Bodnar GPSDO
-   * Classic Leo Bodnar GPSDO mini
- * `lbe142x.py`
-   * LBE-1421
+| Tool         | USB ID      | Device                                                          |
+|--------------|-------------|-----------------------------------------------------------------|
+| `lbgpsdo.py` | `1dd2:2210` | Classic dual output "GPS Reference Clock" (part LBE-1418), Si5328 PLL, 450 Hz to 800 MHz |
+| `lbgpsdo.py` | `1dd2:2211` | Classic "Mini GPS Reference Clock", single output               |
+| `lbe142x.py` | `1dd2:2444` | LBE-1421 GPSDO Locked Clock Source                              |
+
+Leo Bodnar sold the classic dual output unit as "Precision GPS Reference
+Clock", part number LBE-1418; it has been replaced by the LBE-1421. Run
+`lsusb | grep 1dd2` to see which USB ID your unit has.
+
+The vendor firmware is closed source. Firmware updates need the vendor's
+Windows tool Firmware Doctor; this project only configures the device.
 
 Installation
 ------------
 
-You need the python `hid` package. See <https://github.com/apmorton/pyhidapi>
-for more information.
+You need the python `hid` package, which wraps the hidapi C library
+(`apt install libhidapi-hidraw0` on Debian and Ubuntu). See
+<https://github.com/apmorton/pyhidapi> for more information. The offline
+commands (`analyze`, `compute`, `pll`) and the Python API for frequency
+planning work without it.
+
+You can run the scripts straight from a checkout, or install the package
+with pip, which also puts an `lbgpsdo` command on your `PATH`:
+
+```
+$ pip install git+https://github.com/fantuz/lbgpsdo
+```
 
 If the package is not provided by your linux distribution you can create an
 virtual python environment.
@@ -31,7 +48,10 @@ Setup
 
 To access the device you need access permission to the device file. Placing
 the file `99-lbgpsdo.rules` under `/etc/udev/rules.d` will ensure that your
-systems `usb` group has access to the device.
+systems `usb` group has access to the device. The rule also tags the device
+with `uaccess`, so the user logged in at the local console gets access
+without any group membership. Reload the rules with
+`udevadm control --reload-rules && udevadm trigger`, or replug the device.
 
 If you do not already have a `usb` system group, you must create one and add
 your username to the group
@@ -65,11 +85,17 @@ positional arguments:
     restore (r)         Restore configuration of a device
     identify (i)        Identify output channel of a device
     analyze (a)         Analyze a configuration
+    compute (c)         Compute PLL settings for output frequencies
+    gps (g)             Show GPS receiver data streamed by the device (experimental)
     pll (p)             Show PLL diagram
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
+  --version             show program's version number and exit
 ```
+
+All `lbgpsdo.py` commands return a non-zero exit code on errors: `1` for
+device errors (no device, no access, timeout), `2` for invalid parameters.
 
 ### LBE-142x series
 
@@ -88,7 +114,7 @@ the serial number of the GPSDO and the product string.
 #### Showing configuration
 
 The `detail` command shows the configuration of a device. If more than one
-device is connected, you must select the proper device by it's serial number
+device is connected, you must select the proper device by its serial number
 or device path.
 
 ```
@@ -118,7 +144,7 @@ Output 2:      25000000 Hz  level: NORMAL
 #### Modify configuration
 
 You can alter the configuration of a device by means of the `modify` command.
-Specifiy the parameters to alter on the command line.
+Specify the parameters to alter on the command line.
 
 This command will set the Output channel to a frequency of 10MHz and channel 2
 to 25MHz.
@@ -158,9 +184,10 @@ $ ./lbe142x.py identify
 
 ### Classic GPSDO
 
-Configuring the classic Leo Bodnar GPSDO requires a detailed unterstanding of
-the internal PLL and the contraints for the different intermediate frequencies
-and dividers.
+Configuring the classic Leo Bodnar GPSDO by hand requires a detailed
+understanding of the internal PLL and the constraints for the different
+intermediate frequencies and dividers. The `compute` command (see below) does
+this for you.
 
 #### Listing devices
 
@@ -194,10 +221,20 @@ $ ./lbgpsdo.py status -s G42610
 G42610    /dev/hidraw0: SAT unlocked  PLL locked    Loss: 1
 ```
 
+For monitoring scripts, `--check` sets the exit code: `0` if every device has
+satellite and PLL lock, `3` if one has not, `1` if no device was found.
+
+```
+$ ./lbgpsdo.py status --check || echo "GPSDO not locked"
+```
+
+If the device sends no status report within two seconds, the command fails
+with a timeout error instead of waiting forever.
+
 #### Showing configuration
 
 The `detail` command shows the configuration of a device. If more than one
-device is connected, you must select the proper device by it's serial number
+device is connected, you must select the proper device by its serial number
 or device path.
 
 ```
@@ -207,6 +244,7 @@ Device information
 VID, PID:     0x1dd2:0x2210
 Device:       /dev/hidraw0
 Product:      GPS Reference Clock
+Model:        GPS Reference Clock (dual output, LBE-1418 family)
 Manufacturer: Leo Bodnar
 S/N:          G42610
 Firmware:     1.18
@@ -251,7 +289,7 @@ pres   =          5/   3 ns =      1.667 ns     Phase offset resolution
 #### Modify configuration
 
 You can alter the configuration of a device by means of the `modify` command.
-Specifiy the parameters to alter on the command line.
+Specify the parameters to alter on the command line.
 
 This command will set the Output channel 1 divider to 12 and disable Output
 channel 2.
@@ -259,6 +297,10 @@ channel 2.
 ```
 $ ./lbgpsdo.py modify --nc1-ls 12 --disable-out2
 ```
+
+Add `--verify` to read the configuration back after writing it; the command
+fails if the device reports different values. `--verify` is also accepted by
+`restore`, `analyze` and `compute`.
 
 To see the available parameters use the help feature of the command.
 
@@ -275,8 +317,8 @@ Configuration:
   --bw MODE             Bandwith mode
   --enable-out1         Enable output 1
   --disable-out1        Disable output 1
-  --enable-out2         Enable output 1
-  --disable-out2        Disable output 1
+  --enable-out2         Enable output 2
+  --disable-out2        Disable output 2
   --level CURRENT       Output drive level in mA
 ```
 
@@ -291,6 +333,87 @@ $ ./lbgpsdo.py modify --nc1-ls 13 --disable-out2
 Parameter error:
 nc1_ls: Output 1 divider NC1_LS must be 1 or even.
 ```
+
+#### Computing settings from frequencies
+
+The `compute` command finds the PLL settings for the output frequencies you
+want, so you don't have to work out the dividers yourself. It works without a
+device.
+
+```
+$ ./lbgpsdo.py compute --f1 10000000 --f2 25000000
+...
+PLL settings
+------------
+N3     =       4  Input divider factor
+N2_HS  =      11  Feedback divider factor
+N2_LS  =     250
+N1_HS  =      11  Output common divider factor
+NC1_LS =      50  Output 1 divider factor
+NC2_LS =      20  Output 2 divider factor
+...
+fin    =                         8000000 Hz     GPS reference frequency
+f3     =    2000000/   1 Hz =    2000000 Hz     Phase detector frequency
+fosc   = 5500000000/   1 Hz = 5500000000 Hz     Oscillator frequency
+fout1  =   10000000/   1 Hz =   10000000 Hz     Output 1 frequency
+fout2  =   25000000/   1 Hz =   25000000 Hz     Output 2 frequency
+```
+
+Frequencies are given in Hz and may be written as `10e6` or as a fraction like
+`1000000/3`. Only exact solutions are accepted. Among them `compute` picks the
+one with the highest phase detector frequency f3, which gives the lowest PLL
+phase noise. Reference frequencies are taken from integer fractions of 48 MHz
+up to 10 MHz, because the u-blox timepulse is derived from a 48 MHz clock and
+those come out without timepulse jitter. If none of them fits, a reference
+frequency that divides the output frequencies is used. Use `--fin` to set the
+reference frequency yourself, or `--keep-fin` to keep the one of the loaded
+configuration.
+
+Both outputs share the oscillator and the N1_HS divider, so not every pair of
+frequencies is possible. If you leave out `--f2`, output 2 gets the same
+divider as output 1 and its enable state is left unchanged; `--f1` enables
+output 1 and `--f2` enables output 2.
+
+`compute` takes the same input and output options as `analyze` (described
+below). To program a device directly, read its current configuration and
+write the result back:
+
+```
+$ ./lbgpsdo.py compute -I -O --f1 10000000 --f2 25000000 --verify
+```
+
+#### Machine readable output
+
+`list`, `status`, `detail`, `modify`, `restore`, `analyze`, `compute` and `gps`
+accept `--json` (`-j`) and then write JSON to stdout. Errors are reported as
+`{"ok": false, "error": ...}` with the same exit codes as in text mode.
+
+```
+$ ./lbgpsdo.py status --json
+[
+  {
+    "vid": 7634,
+    "pid": 8720,
+    "usb_id": "1dd2:2210",
+    "model": "GPS Reference Clock (dual output, LBE-1418 family)",
+    "path": "/dev/hidraw0",
+    "product": "GPS Reference Clock",
+    "manufacturer": "Leo Bodnar",
+    "serial": "G42610",
+    "firmware": "1.18",
+    "status": {
+      "loss_count": 1,
+      "sat_lock": false,
+      "pll_lock": true,
+      "locked": false
+    }
+  }
+]
+```
+
+`detail --json` adds `config` (all settings, with the drive level also in mA
+as `level_ma`), `freq` (every frequency of the plan as
+`{"value": float, "exact": "numerator/denominator"}`), `errors` and `valid`.
 
 #### Backup and restore configuration
 
@@ -340,6 +463,32 @@ Resume to normal operation by using the `--off` parameter.
 ```
 $ ./lbgpsdo.py identify --off
 ```
+
+With `--seconds` the LED blinks for that time and then stops by itself.
+
+```
+$ ./lbgpsdo.py identify --out1 --seconds 3
+```
+
+#### GPS receiver data (experimental)
+
+The `gps` command listens on the device's interrupt endpoint and decodes the
+u-blox UBX messages it carries: position and fix (NAV-PVT), satellites with
+signal strength (NAV-SAT), receiver clock bias and drift (NAV-CLOCK) and the
+receiver version (MON-VER). By default it only listens and sends nothing to
+the device.
+
+```
+$ ./lbgpsdo.py gps --duration 5
+$ ./lbgpsdo.py gps --follow --json
+```
+
+The Mini only streams GPS data after a vendor command sequence, which
+`--enable-stream` sends; `--version` requests the receiver version. These
+commands were documented by the [lbe-142x](https://github.com/bvernoux/lbe-142x)
+project from USB captures of the Mini's vendor tool. They are untested on the
+dual output GPS Reference Clock (LBE-1418), so there you need `--force` to
+send them. If you try it, please report whether it works.
 
 #### Analyzing configurations
 
@@ -401,6 +550,36 @@ an write to the same device.
 The `analyze` command is thus a more general version of the `modify`, `backup`
 and `restore` commands.
 
+#### Python API
+
+`lbgpsdo.py` is also an importable module (after `pip install`, or with the
+checkout on `PYTHONPATH`). Everything the command line shows is available as
+plain data:
+
+```python
+import lbgpsdo
+
+# Offline: find settings for 10 MHz and 25 MHz and look at the plan.
+g = lbgpsdo.GPSDO()
+g.compute(10e6, 25e6)
+g.update(out1 = True, out2 = True)
+print(g.plan()['freq']['fosc'])
+
+# With a device: status, configuration and plan as a JSON-ready dict.
+with lbgpsdo.GPSDODevice.open() as d:
+    info = d.info()
+    print(info['status']['locked'], info['freq']['fout1']['value'])
+
+    d.compute(10e6, 25e6)
+    d.write()
+    assert not d.verify()
+```
+
+Device errors raise `GPSDODeviceError` (`GPSDONotFound` when no device or more
+than one matches, `GPSDOTimeout` when no status report arrives), invalid
+settings raise `GPSDOConfigurationException`. `UBXParser` decodes UBX byte
+streams independently of a device.
+
 #### Miscellaneous
 
 The `pll` command shows a diagram of the PLL together with the constraints of
@@ -433,15 +612,27 @@ configuration is written to the device or exported into a file (commands
 `modify`, `backup`, `restore`, `analyze`). The limit violations are still shown
 in the diagnostic output.
 
-### Future plans
+### Hardware testing status
 
-It is planned to extend the tool by a `compute` command which determins all
-settings from specified output frequencies.
+The tests in `tests/` run without hardware against an emulated device
+(`python -m pytest tests`). The commands that existed before this fork
+(`list`, `status`, `detail`, `modify`, `backup`, `restore`, `identify`,
+`analyze`) were developed by the upstream author against real devices; this
+fork changes their error handling and adds options, which still need a check
+on hardware. `compute` writes through the same code
+path as `modify`. The `gps` command, `--enable-stream` and `--version` have
+not been tried on real hardware with this tool yet.
 
 Acknowledgements
 ----------------
 
-Thanks to the Leo Bodnar techical support for providing details information.
+Thanks to the Leo Bodnar technical support for providing details information.
+
+The automatic divider search and the GPS stream support were inspired by
+[lbe-142x](https://github.com/bvernoux/lbe-142x) by Benjamin Vernoux (MIT
+licence), which documents the LBE-Mini protocol. The Python code here is a new
+implementation.
+
 See
 
  * <https://github.com/simontheu/lb-gps-linux>
