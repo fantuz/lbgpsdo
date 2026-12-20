@@ -34,6 +34,10 @@ cli = Analysis(
 
 icon = str(assets / ( "icon.ico" if sys.platform == "win32" else "icon.icns" ))
 
+# The Python of the build machines carries debug symbols; strip them on Linux
+# (halves the download). macOS keeps them, stripping would break signatures.
+strip = sys.platform.startswith("linux")
+
 if sys.platform == "darwin":
     # A macOS app is a folder (onedir) inside an .app bundle.
     exe = EXE(PYZ(gui.pure), gui.scripts, [], name = "lbgpsdo-gui", console = False,
@@ -57,7 +61,7 @@ if sys.platform == "darwin":
 else:
     # One self-contained file per program on Windows and Linux.
     EXE(PYZ(gui.pure), gui.scripts, gui.binaries, gui.datas, [], name = "lbgpsdo-gui",
-        console = False, upx = False, icon = icon if sys.platform == "win32" else None)
+        console = False, upx = False, strip = strip, icon = icon if sys.platform == "win32" else None)
 
 EXE(PYZ(cli.pure), cli.scripts, cli.binaries, cli.datas, [], name = "lbgpsdo",
-    console = True, upx = False, icon = icon if sys.platform == "win32" else None)
+    console = True, upx = False, strip = strip, icon = icon if sys.platform == "win32" else None)

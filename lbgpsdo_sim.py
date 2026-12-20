@@ -90,6 +90,8 @@ class SimulatedClock(object):
         self.commands = []
         self.lock = threading.Lock()
         self.opened = 0
+        # Set to False to simulate pulling the USB cable.
+        self.connected = True
         g = lbgpsdo.GPSDO()
         g.update(**(config or _default_config()))
         self._load(g)
@@ -125,12 +127,19 @@ class SimulatedClock(object):
 
     # hid.Device interface
 
+    def _check_connected(self):
+        if not self.connected:
+            raise OSError("simulated clock unplugged")
+
+
     def get_feature_report(self, report_id, size):
+        self._check_connected()
         with self.lock:
             return bytes(self.state[:size])
 
 
     def send_feature_report(self, data):
+        self._check_connected()
         data = bytes(data)
         if not data or data[0] != 0:
             raise OSError("report ID must be zero")
@@ -153,6 +162,7 @@ class SimulatedClock(object):
 
 
     def read(self, size, timeout = None):
+        self._check_connected()
         with self.lock:
             if self.ubx:
                 return bytes([ self.loss_count, self._status() | 0x80 ]) + self.ubx.pop(0)
@@ -264,6 +274,8 @@ class SimulatedHid(object):
 
     def enumerate(self, vid = 0, pid = 0):
         for clock in self.clocks:
+            if not clock.connected:
+                continue
             d = clock.dinfo()
             if vid and vid != d['vendor_id']:
                 continue
@@ -276,7 +288,7 @@ class SimulatedHid(object):
         if isinstance(path, str):
             path = path.encode()
         for clock in self.clocks:
-            if clock.dinfo()['path'] == path:
+            if clock.connected and clock.dinfo()['path'] == path:
                 clock.opened += 1
                 return clock
         raise OSError("no simulated clock at %r" % ( path, ))

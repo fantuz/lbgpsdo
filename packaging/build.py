@@ -108,6 +108,27 @@ def _doctor(cli, env):
     return r.stdout
 
 
+def sizes(gui_exe, cli):
+    """
+    Print the size of each program and its largest parts, to keep an eye on
+    the download size.
+    """
+
+    for exe in ( gui_exe, cli ):
+        print("%s  %.1f MB" % ( exe.name, exe.stat().st_size / 1e6 ))
+        if SYSTEM == "macos":
+            continue
+        try:
+            from PyInstaller.archive.readers import CArchiveReader
+            toc = CArchiveReader(str(exe)).toc
+            # Entries are (offset, compressed size, size, flag, type).
+            largest = sorted(( ( entry[1], name ) for name, entry in toc.items() ), reverse = True)[:6]
+            for size, name in largest:
+                print("    %7.1f MB compressed  %s" % ( size / 1e6, name ))
+        except Exception as e:                       # diagnostics only
+            print("    (cannot list the parts: %s)" % e)
+
+
 def licences(target):
     """
     Copy the licences of everything inside the programs.
@@ -220,6 +241,7 @@ def main():
             shutil.rmtree(path)
     pyinstaller()
     bundle, gui_exe, cli = programs()
+    sizes(gui_exe, cli)
     if args.smoke_test:
         smoke_test(gui_exe, cli)
     out = archive(stage(bundle, cli))

@@ -638,6 +638,7 @@ class App(object):
         self.last_write = None
         self.closing = False
         self.reconnect_at = None
+        self.searching = False
         self._plan_source = None
         self._plan_base = None
         # Replaced by the smoke test.
@@ -694,8 +695,9 @@ class App(object):
         self.banner = tk.Label(main, anchor = "w", justify = "left", padx = 10, pady = 7, fg = "white",
                                bg = COLOURS['unknown'], font = self._banner_font, text = "Looking for clocks")
         self.banner.grid(row = 1, column = 0, sticky = "ew", pady = ( 10, 0 ))
-        self.note = ttk.Label(main, text = "", wraplength = 780, justify = "left")
+        self.note = ttk.Label(main, text = "", justify = "left")
         self.note.grid(row = 2, column = 0, sticky = "ew", pady = ( 4, 0 ))
+        main.bind("<Configure>", lambda e: self.note.configure(wraplength = max(200, e.width - 30)))
 
         panels = ttk.Frame(main)
         panels.grid(row = 3, column = 0, sticky = "nsew", pady = ( 8, 0 ))
@@ -709,7 +711,7 @@ class App(object):
                                              ( 'out1', "Output 1" ), ( 'out2', "Output 2" ), ( 'level', "Drive level" ),
                                              ( 'serial', "Serial number" ), ( 'firmware', "Firmware" ), ( 'usb', "USB" ) )):
             ttk.Label(clock, text = label).grid(row = i, column = 0, sticky = "nw", padx = ( 0, 10 ))
-            value = ttk.Label(clock, text = "", wraplength = 260, justify = "left")
+            value = ttk.Label(clock, text = "", wraplength = "7c", justify = "left")
             value.grid(row = i, column = 1, sticky = "nw")
             self.clock_rows[key] = value
         clock.columnconfigure(1, weight = 1)
@@ -868,7 +870,7 @@ class App(object):
             child.destroy()
         for i, ( label, text ) in enumerate(rows):
             ttk.Label(self.receiver_frame, text = label).grid(row = i, column = 0, sticky = "nw", padx = ( 0, 10 ))
-            ttk.Label(self.receiver_frame, text = text, wraplength = 260, justify = "left").grid(row = i, column = 1, sticky = "nw")
+            ttk.Label(self.receiver_frame, text = text, wraplength = "7c", justify = "left").grid(row = i, column = 1, sticky = "nw")
 
 
     def _open_folder(self, path):
@@ -917,6 +919,10 @@ class App(object):
         if not value:
             self.device_var.set("")
             self._close_session()
+            if self.searching:
+                # Lost a clock: keep looking until it is back.
+                self.reconnect_at = time.monotonic() + 3
+                return
             self._set_banner('unknown', "No clock found",
                              "Check the USB cable. On Linux, install the udev rule and run Clock > Check the setup. "
                              "Clock > Simulated clock tries the window without hardware.")
@@ -963,6 +969,7 @@ class App(object):
             self.log(error_text(value))
             return
         self.session = value
+        self.searching = False
         ident = value.identity
         self.log("Opened %s (%s, %s)" % ( ident['serial'], ident['model'], ident['path'] ))
         single = ident['single']
@@ -985,6 +992,7 @@ class App(object):
 
 
     def _toggle_simulation(self):
+        self.searching = False
         self.simulate = "normal" if self.simulate_var.get() else None
         self._set_title()
         self._close_session()
@@ -1022,6 +1030,7 @@ class App(object):
         self._close_session()
         self._clear_status()
         self._set_banner('bad', "Clock disconnected", error_text(error) + "\nLooking for it again every few seconds.")
+        self.searching = True
         self.reconnect_at = time.monotonic() + 3
 
 
@@ -1385,8 +1394,8 @@ class App(object):
 class SmokeTest(object):
     """
     Runs through status, receiver, a frequency and level change, a change
-    that must not touch the PLL and a restore, against the simulated
-    "ublox7" clock. Used by CI on every packaged build.
+    that must not touch the PLL, a restore and a USB unplug, against the
+    simulated "ublox7" clock. Used by CI on every packaged build.
     """
 
     TIMEOUT_S = 90
@@ -1480,6 +1489,13 @@ class SmokeTest(object):
         state = self.clock().state
         self.check(state[0] == 3 and state[1] == 0, "restore did not bring back outputs and level")
         yield lambda: app.snapshot and app.freq_vars[2].get() == "25 MHz" and not app.editor_dirty
+
+        # Pull the USB cable and plug it in again.
+        self.clock().connected = False
+        yield lambda: app.session is None and app.searching
+        self.check(app.banner.cget("text") == "Clock disconnected", "banner: %r" % app.banner.cget("text"))
+        self.clock().connected = True
+        yield lambda: app.session is not None and app.snapshot is not None and not app.searching
 
 
     def _run(self):
@@ -1585,7 +1601,7 @@ def main(argv = None):
             _say(sys.stderr, "smoke test FAILED: %s" % ( smoke.failed or "window closed early" ), report)
             return 1
         _say(sys.stdout, "smoke test passed: status, receiver, frequency and level change, "
-                         "output switch without PLL change, restore", report)
+                         "output switch without PLL change, restore, reconnect after unplug", report)
     return 0
 
 

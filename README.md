@@ -1,9 +1,9 @@
 Leo Bodnar GPSDO Configuration Utility
 ======================================
 
-This project provides a set of command line utilities and a Python API to
-calculate, analyze, retrieve and update the configuration of Leo Bodnar GPSDO
-devices. The provided tools support the following devices:
+This project provides a desktop app, a set of command line utilities and a
+Python API to calculate, analyze, retrieve and update the configuration of Leo
+Bodnar GPSDO devices. The provided tools support the following devices:
 
 | Tool         | USB ID      | Device                                                          |
 |--------------|-------------|-----------------------------------------------------------------|
@@ -20,6 +20,29 @@ Clock", part number LBE-1418; it has been replaced by the LBE-1421. Run
 The vendor firmware is closed source. Firmware updates need the vendor's
 Windows tool Firmware Doctor; this project only configures the device.
 
+Desktop app
+-----------
+
+`lbgpsdo-gui` shows the clock's PLL lock next to the GPS receiver's own fix
+and changes output frequencies, output on/off and the drive level. Every
+change is reviewed first, the current settings are backed up, and the clock is
+read back afterwards. It supports the `1dd2:2210` and `1dd2:2211` clocks.
+
+![The desktop app with a simulated clock](assets/screenshot.png)
+
+Download it for your system from the
+[latest release](https://github.com/fantuz/lbgpsdo/releases/latest); each
+archive also holds the standalone `lbgpsdo` command line tool and needs no
+Python installation:
+
+| Windows | macOS | Linux |
+|---------|-------|-------|
+| [x64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-windows-x86_64.zip) · [Arm64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-windows-arm64.zip) | [Apple silicon](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-macos-arm64.zip) · [Intel](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-macos-x86_64.zip) | [x64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-linux-x86_64.tar.gz) · [Arm64](https://github.com/fantuz/lbgpsdo/releases/latest/download/lbgpsdo-linux-arm64.tar.gz) |
+
+The builds are not signed. The [desktop app guide](docs/desktop.md) explains
+the first start on each system, what the window shows, how changes are made
+safe, and how to try it with a simulated clock (*Clock > Simulated clock*).
+
 Installation
 ------------
 
@@ -35,7 +58,8 @@ commands (`analyze`, `compute`, `pll`) and the Python API for frequency
 planning work without it.
 
 You can run the scripts straight from a checkout, or install the package
-with pip, which also puts an `lbgpsdo` command on your `PATH`:
+with pip, which also puts the `lbgpsdo`, `lbe142x` and `lbgpsdo-gui` commands
+on your `PATH`:
 
 ```
 $ pip install git+https://github.com/fantuz/lbgpsdo
@@ -48,6 +72,20 @@ virtual python environment.
 $ virtualenv DIRECTORY
 $ source DIRECTORY/bin/activate
 $ pip install -r requirements.txt
+```
+
+The desktop app (`lbgpsdo_gui.py`, `lbgpsdo-gui`) also needs tkinter, which
+Debian and Ubuntu ship as `python3-tk`.
+
+Every command and the desktop app can run against a simulated clock instead
+of hardware: set the environment variable `LBGPSDO_SIMULATE` to `normal`,
+`ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix` or
+`mini`, or a comma separated list of them. Settings written to a simulated
+clock live in memory only.
+
+```
+$ LBGPSDO_SIMULATE=ublox7 ./lbgpsdo.py status
+SIM00001  sim:0: SAT unlocked  PLL locked    Loss: 1
 ```
 
 Setup
@@ -798,8 +836,9 @@ in the diagnostic output.
 
 ### Hardware testing status
 
-The tests in `tests/` run without hardware against an emulated device
-(`python -m pytest tests`). The commands that existed before this fork
+The tests in `tests/` run without hardware against an emulated device and the
+simulated clock of `lbgpsdo_sim.py` (`python -m pytest tests`; the window test
+needs a display, use `xvfb-run -a` on a headless Linux). The commands that existed before this fork
 (`list`, `status`, `detail`, `modify`, `backup`, `restore`, `identify`,
 `analyze`) were developed by the upstream author against real devices; this
 fork changes their error handling and adds options. On a real LBE-1418 with a
@@ -809,6 +848,11 @@ u-blox 7 (Debian 13, Debian's `python3-hid`), `list`, `status`, `detail`,
 `restore`, `identify`, frequency changes with `modify`, `compute` and
 `preset apply`, which write through the same code path, and
 `gps --enable-stream`.
+
+Desktop app: built and smoke tested by CI on Windows, macOS and Linux (x64 and
+Arm64) against the simulated clock. It uses the code paths of `status`,
+`gps --poll`, `backup`, `restore` and `modify` listed above, but has not been
+run against a real clock yet.
 
 `lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
 them on a real LBE-1421. The LBE-1420 and LBE-1423 support, the read-back
