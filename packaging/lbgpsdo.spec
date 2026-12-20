@@ -55,6 +55,9 @@ if sys.platform == "darwin":
             "CFBundleShortVersionString": version,
             "CFBundleVersion": version,
             "NSHighResolutionCapable": True,
+            # The window polls the clock every two seconds; App Nap would
+            # stretch those timers while the window is in the background.
+            "NSAppSleepDisabled": True,
             "NSHumanReadableCopyright": "GNU GPL version 3 or later",
         },
     )

@@ -1411,6 +1411,7 @@ class SmokeTest(object):
         self.deadline = time.monotonic() + self.TIMEOUT_S
         self.steps = iter(self._steps())
         self.waiting = None
+        self.step = "starting"
         app.root.after(200, self._run)
 
 
@@ -1425,7 +1426,7 @@ class SmokeTest(object):
 
     def fail(self, text):
         if self.failed is None:
-            self.failed = text
+            self.failed = text if text.startswith("timed out") else "while %s: %s" % ( self.step, text )
 
 
     def check(self, condition, text):
@@ -1439,13 +1440,13 @@ class SmokeTest(object):
 
     def _steps(self):
         app = self.app
-        yield lambda: app.snapshot is not None and app.snapshot['status'] and app.snapshot['status']['pll_lock'] \
+        yield "waiting for the first status with PLL lock", lambda: app.snapshot is not None and app.snapshot['status'] and app.snapshot['status']['pll_lock'] \
             and app.editor_filled
         self.check(app.freq_vars[1].get() == "10 MHz" and app.freq_vars[2].get() == "25 MHz",
                    "editor shows %r / %r" % ( app.freq_vars[1].get(), app.freq_vars[2].get() ))
 
         app.receiver_button.invoke()
-        yield lambda: app.receiver is not None and 'receiver' not in app.pending
+        yield "reading the receiver", lambda: app.receiver is not None and 'receiver' not in app.pending
         self.check(app.receiver['fix_ok'] is True, "receiver fix not shown: %r" % app.receiver)
         level, _, note = verdict(app.snapshot['status'], app.receiver)
         self.check(level == "good" and note == FLAG_NOTE, "verdict %s, note %r" % ( level, note ))
@@ -1454,7 +1455,7 @@ class SmokeTest(object):
         app.freq_vars[2].set("27 MHz")
         app.level_var.set(app.level_choices[3])
         app.write_button.invoke()
-        yield lambda: app.last_write is not None
+        yield "writing 27 MHz and 32 mA", lambda: app.last_write is not None
         ok, backup = app.last_write
         self.check(ok, "write failed: %r" % ( backup, ))
         self.check(os.path.isfile(backup), "no backup file %r" % backup)
@@ -1469,42 +1470,50 @@ class SmokeTest(object):
         self.check(freq['fout2'] == 27000000 and freq['fout1'] == 10000000 and cfg.level == 3,
                    "clock has %s / %s at level %s" % ( freq['fout1'], freq['fout2'], cfg.level ))
 
-        yield lambda: app.snapshot and not app.editor_dirty and app.freq_vars[2].get() == "27 MHz"
+        yield "waiting for the status after the write", lambda: app.snapshot and not app.editor_dirty and app.freq_vars[2].get() == "27 MHz"
         app.last_write = None
         sent = len(self.clock().commands)
         app.out_vars[2].set(False)
         app.write_button.invoke()
-        yield lambda: app.last_write is not None
+        yield "switching output 2 off", lambda: app.last_write is not None
         self.check(app.last_write[0], "switching output 2 off failed: %r" % ( app.last_write[1], ))
         new = self.clock().commands[sent:]
         self.check(not any(c[1] == 4 for c in new), "switching an output reprogrammed the PLL")
         self.check(self.clock().state[0] == 1, "output 2 still on")
         self.check(self.confirmations[-1][1] == "", "PLL warning shown for an output switch")
 
-        yield lambda: 'snapshot' not in app.pending and app.snapshot and not app.snapshot['config']['out2']
+        yield "waiting for the status with output 2 off", lambda: 'snapshot' not in app.pending and app.snapshot and not app.snapshot['config']['out2']
         app.last_write = None
         app.restore_file(backup)
-        yield lambda: app.last_write is not None
+        yield "restoring the backup", lambda: app.last_write is not None
         self.check(app.last_write[0], "restore failed: %r" % ( app.last_write[1], ))
         state = self.clock().state
         self.check(state[0] == 3 and state[1] == 0, "restore did not bring back outputs and level")
-        yield lambda: app.snapshot and app.freq_vars[2].get() == "25 MHz" and not app.editor_dirty
+        yield "waiting for the status after the restore", lambda: app.snapshot and app.freq_vars[2].get() == "25 MHz" and not app.editor_dirty
 
         # Pull the USB cable and plug it in again.
         self.clock().connected = False
-        yield lambda: app.session is None and app.searching
+        yield "waiting for the window to notice the unplugged clock", lambda: app.session is None and app.searching
         self.check(app.banner.cget("text") == "Clock disconnected", "banner: %r" % app.banner.cget("text"))
         self.clock().connected = True
-        yield lambda: app.session is not None and app.snapshot is not None and not app.searching
+        yield "waiting for the window to find the clock again", lambda: app.session is not None and app.snapshot is not None and not app.searching
+
+
+    def _state(self):
+        app = self.app
+        lines = app.log_text.get("1.0", "end").strip().splitlines()[-15:]
+        return "\n  pending jobs: %s\n  session: %s, searching: %s\n  banner: %r\n  window log:\n    %s" % \
+            ( sorted(app.pending) or "none", "open" if app.session else "none", app.searching,
+              app.banner.cget("text"), "\n    ".join(lines) or "(empty)" )
 
 
     def _run(self):
         try:
             if self.failed is None:
                 if self.waiting is None or self.waiting():
-                    self.waiting = next(self.steps)
+                    self.step, self.waiting = next(self.steps)
                 if time.monotonic() > self.deadline:
-                    self.fail("timed out")
+                    self.fail("timed out while %s%s" % ( self.step, self._state() ))
         except StopIteration:
             self.done = True
         except Exception:
