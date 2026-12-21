@@ -777,7 +777,8 @@ class App(object):
         self.receiver_button = ttk.Button(controls, text = "Read receiver now", command = self.read_receiver)
         self.receiver_button.grid(row = 0, column = 0)
         self.auto_receiver = tk.BooleanVar(value = True)
-        ttk.Checkbutton(controls, text = "every minute", variable = self.auto_receiver).grid(row = 0, column = 1, padx = 8)
+        self.auto_receiver_check = ttk.Checkbutton(controls, text = "every minute", variable = self.auto_receiver)
+        self.auto_receiver_check.grid(row = 0, column = 1, padx = 8)
         self.receiver_age = ttk.Label(controls, text = "")
         self.receiver_age.grid(row = 0, column = 2, sticky = "e")
         controls.columnconfigure(2, weight = 1)
@@ -1001,7 +1002,7 @@ class App(object):
         self.snapshot = None
         self.receiver = None
         self.receiver_at = None
-        self.receiver_button.configure(state = "normal")
+        self._set_receiver_controls(True)
         self.editor_filled = False
         self.editor_dirty = False
         self._set_editor_state(False)
@@ -1078,7 +1079,7 @@ class App(object):
         elif not self.session and self.reconnect_at and time.monotonic() > self.reconnect_at:
             self.reconnect_at = None
             self.scan()
-        if self.receiver_at is not None:
+        if self.receiver_at is not None and self._receiver_can_answer():
             self.receiver_age.configure(text = "read %d s ago" % ( time.monotonic() - self.receiver_at ))
         self.root.after(REFRESH_MS, self._tick)
 
@@ -1171,6 +1172,15 @@ class App(object):
         self.submit('receiver', self.session.read_receiver)
 
 
+    def _set_receiver_controls(self, usable):
+        # A clock that cannot pass receiver data on is never asked: no
+        # button, no "every minute", no age of the last answer.
+        state = "normal" if usable else "disabled"
+        self.receiver_button.configure(state = state)
+        self.auto_receiver_check.configure(state = state)
+        self.receiver_age.configure(text = "" if usable else "not available on this clock")
+
+
     def _receiver_can_answer(self):
         # False once the clock turned out to have no room for receiver data;
         # the device layer then sends no receiver query anyway.
@@ -1187,12 +1197,13 @@ class App(object):
                 self.log("Reading the receiver failed: %s" % error_text(value))
             return
         self.receiver = value['view']
+        self._show_receiver_rows(self.receiver['rows'])
         if not self.receiver['receiver_data']:
-            self.receiver_button.configure(state = "disabled")
+            self._set_receiver_controls(False)
             self.log("The receiver of this clock cannot be asked: its status reports have no room for "
                      "receiver data. Lock is judged by the PLL and the clock's own GPS flag.")
-        self._show_receiver_rows(self.receiver['rows'])
-        self.receiver_age.configure(text = "read just now")
+        else:
+            self.receiver_age.configure(text = "read just now")
         self._update_banner()
 
 
@@ -1500,7 +1511,8 @@ class SmokeTest(object):
     """
     Runs through status, receiver, the self-test, a frequency and level
     change, a change that must not touch the PLL, a restore, a USB unplug and a clock
-    that cannot be read, against the simulated "ublox7" clock. Used by CI on every packaged build.
+    that cannot be read, against the simulated "ublox7" clock, then opens a
+    simulated clock on firmware 1.05. Used by CI on every packaged build.
     """
 
     TIMEOUT_S = 120
@@ -1633,6 +1645,20 @@ class SmokeTest(object):
             and not app.searching and app.failures == 0
         app.reconnect_s = RECONNECT_S
 
+        # A clock on firmware 1.05 has no room for receiver data: it is never
+        # asked, and the receiver controls say so.
+        app._close_session()
+        app.submit('simulate', use_simulation, "fw105")
+        app.scan()
+        yield "opening a clock on firmware 1.05", lambda: app.session is not None and app.receiver is not None \
+            and 'receiver' not in app.pending and not app.busy()
+        self.check(app.receiver['receiver_data'] is False, "receiver view: %r" % app.receiver)
+        self.check(app.receiver_button.instate([ "disabled" ]) and app.auto_receiver_check.instate([ "disabled" ]),
+                   "receiver controls still usable")
+        self.check(app.receiver_age.cget("text") == "not available on this clock",
+                   "receiver age: %r" % app.receiver_age.cget("text"))
+        self.check(not [ c for c in self.clock().commands if c[1] == 8 ], "a receiver query was sent")
+
 
     def _state(self):
         app = self.app
@@ -1745,7 +1771,7 @@ def main(argv = None):
             _say(sys.stderr, "smoke test FAILED: %s" % ( smoke.failed or "window closed early" ), report)
             return 1
         _say(sys.stdout, "smoke test passed: status, receiver, self-test, frequency and level change, "
-                         "output switch without PLL change, restore, reconnect after unplug", report)
+                         "output switch without PLL change, restore, reconnect after unplug, unreadable clock, clock without receiver data", report)
     return 0
 
 

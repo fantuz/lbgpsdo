@@ -82,9 +82,9 @@ shows or logs the position.
 
 A clock whose status reports have no room for receiver data (the LBE-1418
 with firmware 1.05) is never asked: the panel says the receiver cannot be
-asked, *Read receiver now* is greyed out, and the banner goes by the PLL and
-the clock's own GPS flag. See "Which firmware passes receiver data on" in the
-README.
+asked, *Read receiver now* and *every minute* are greyed out, and the banner
+goes by the PLL and the clock's own GPS flag. See "Which firmware passes
+receiver data on" in the README.
 
 On some clocks the clock's own GPS flag says "unlocked" although the
 receiver has a fix and the output is steered by GPS (see "SAT unlocked
