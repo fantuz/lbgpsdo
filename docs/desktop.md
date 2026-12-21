@@ -36,8 +36,7 @@ The builds are not signed:
 * **Windows**: unpack the zip and start `lbgpsdo-gui.exe`. If SmartScreen says
   the program is unknown, choose *More info*, then *Run anyway*. The clock is a
   standard USB HID device, no driver is needed. The window of version 0.4.0
-  cannot read the settings of a real clock on Windows; this is fixed in the
-  source after 0.4.0.
+  cannot read the settings of a real clock on Windows; use 0.4.1 or newer.
 * **macOS**: unpack the zip and move `lbgpsdo.app` to Applications. The app is
   not notarized: the first time, Control-click it, choose *Open* and confirm.
 * **Linux**: unpack the archive and run `./lbgpsdo-gui`. To use the clock
@@ -66,7 +65,7 @@ The **banner** sums up the state:
 | Locked: PLL locked and the GPS receiver has a fix | The outputs are locked to a GPS steered reference |
 | PLL locked, but the GPS receiver has no fix | The outputs are stable but not steered by GPS (holdover) |
 | PLL unlocked | The outputs are not locked |
-| PLL locked, the clock reports no GPS lock | The receiver was not read yet, or does not answer |
+| PLL locked, the clock reports no GPS lock | The receiver was not read yet, does not answer, or cannot be asked |
 
 **Clock status** comes from the clock's status report every two seconds: PLL
 lock, the clock's own GPS flag, the loss count, the outputs, the drive level
@@ -80,6 +79,12 @@ clock is opened, when you press *Read receiver now*, and once a minute while
 no setting. *Accuracy* is the receiver's own estimate of its time and
 frequency error (UBX NAV-CLOCK), shown while it has a fix. The window never
 shows or logs the position.
+
+A clock whose status reports have no room for receiver data (the LBE-1418
+with firmware 1.05) is never asked: the panel says the receiver cannot be
+asked, *Read receiver now* is greyed out, and the banner goes by the PLL and
+the clock's own GPS flag. See "Which firmware passes receiver data on" in the
+README.
 
 On some clocks the clock's own GPS flag says "unlocked" although the
 receiver has a fix and the output is steered by GPS (see "SAT unlocked
@@ -157,6 +162,7 @@ real one, with in-memory settings. From the command line:
 lbgpsdo-gui --simulate            # a normal clock
 lbgpsdo-gui --simulate ublox7     # its GPS flag says unlocked, the receiver has a fix
 lbgpsdo-gui --simulate nofix      # receiver without fix
+lbgpsdo-gui --simulate fw105      # firmware 1.05: the receiver cannot be asked
 lbgpsdo-gui --simulate mini       # Mini, single output
 ```
 

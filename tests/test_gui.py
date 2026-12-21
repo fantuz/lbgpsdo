@@ -196,6 +196,21 @@ def test_receiver_view_from_simulated_clock(sim):
     assert rows['Accuracy'] == "time ±25 ns, frequency ±0.31 ppb (receiver's estimate)"
 
 
+def test_receiver_view_on_a_clock_without_receiver_data(sim):
+    h = sim("fw105")
+    s = session(h)
+    try:
+        r = s.read_receiver(duration = 0.6)
+    finally:
+        s.close()
+    assert r['view']['receiver_data'] is False and r['view']['fix_ok'] is None
+    assert r['view']['rows'] == [ ( "Receiver", gui.NO_RECEIVER_DATA_ROW ) ]
+    assert h.clocks[0].commands == []
+    flag_off = dict(sat_lock = False, pll_lock = True)
+    assert gui.verdict(flag_off, r['view'])[1] == "PLL locked, the clock reports no GPS lock"
+    assert gui.verdict(dict(sat_lock = True, pll_lock = True), r['view'])[0] == "good"
+
+
 def test_session_identity_shows_vendor_firmware_number(sim):
     h = sim("ublox7")
     s = session(h)

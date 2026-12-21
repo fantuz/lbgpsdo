@@ -263,13 +263,18 @@ def receiver_view(result):
     The position (latitude, longitude, height) is left out on purpose: the
     window, its log and screenshots of it never show where the antenna is.
 
-    :returns: { 'answered': bool, 'fix_ok': bool | None, 'rows': [ (label, text) ] }
+    :returns: { 'answered': bool, 'fix_ok': bool | None, 'receiver_data': bool,
+                'rows': [ (label, text) ] }
     """
 
     stats = result.get('stats') or {}
     summary = result.get('summary') or {}
     messages = result.get('messages') or {}
-    view = { 'answered': bool(stats.get('ubx_reports')), 'fix_ok': None, 'rows': [] }
+    view = { 'answered': bool(stats.get('ubx_reports')), 'fix_ok': None,
+             'receiver_data': result.get('receiver_data') is not False, 'rows': [] }
+    if not view['receiver_data']:
+        view['rows'] = [ ( "Receiver", NO_RECEIVER_DATA_ROW ) ]
+        return view
     if not view['answered']:
         view['rows'] = [ ( "Receiver", "no answer: this clock may not pass receiver queries through" ) ]
         return view
@@ -316,6 +321,9 @@ def receiver_view(result):
     return view
 
 
+NO_RECEIVER_DATA_ROW = ("cannot be asked: this clock's status reports have no room for receiver data "
+                        "(firmware 1.05 of the LBE-1418). Lock is judged by the PLL and the clock's own GPS flag.")
+
 FLAG_NOTE = ("The clock's own GPS flag says unlocked, but its receiver has a fix. Some clocks "
              "report this wrongly; the receiver and the PLL lock are the better guide. See the README.")
 
@@ -341,6 +349,8 @@ def verdict(status, receiver = None):
         return ( "warn", "PLL locked, but the GPS receiver has no fix: the outputs are not steered by GPS", note )
     if status['sat_lock']:
         return ( "good", "Locked: the clock reports GPS and PLL lock", note )
+    if receiver and receiver.get('receiver_data') is False:
+        return ( "warn", "PLL locked, the clock reports no GPS lock", note )
     return ( "warn", "PLL locked, the clock reports no GPS lock. Read the receiver to see its own fix", note )
 
 
@@ -957,6 +967,7 @@ class App(object):
         self.snapshot = None
         self.receiver = None
         self.receiver_at = None
+        self.receiver_button.configure(state = "normal")
         self.editor_filled = False
         self.editor_dirty = False
         self._set_editor_state(False)
@@ -1021,7 +1032,7 @@ class App(object):
             return
         if self.session and not self.busy():
             self.refresh()
-            if self.auto_receiver.get() and 'receiver' not in self.pending and \
+            if self.auto_receiver.get() and 'receiver' not in self.pending and self._receiver_can_answer() and \
                ( self.receiver_at is None or time.monotonic() - self.receiver_at > RECEIVER_EVERY_S ):
                 self.read_receiver()
         elif not self.session and self.reconnect_at and time.monotonic() > self.reconnect_at:
@@ -1103,10 +1114,16 @@ class App(object):
     # Receiver
 
     def read_receiver(self):
-        if not self.session or 'receiver' in self.pending:
+        if not self.session or 'receiver' in self.pending or not self._receiver_can_answer():
             return
         self.receiver_button.configure(state = "disabled")
         self.submit('receiver', self.session.read_receiver)
+
+
+    def _receiver_can_answer(self):
+        # False once the clock turned out to have no room for receiver data;
+        # the device layer then sends no receiver query anyway.
+        return not ( self.receiver and self.receiver.get('receiver_data') is False )
 
 
     def _on_receiver(self, ok, value):
@@ -1119,6 +1136,10 @@ class App(object):
                 self.log("Reading the receiver failed: %s" % error_text(value))
             return
         self.receiver = value['view']
+        if not self.receiver['receiver_data']:
+            self.receiver_button.configure(state = "disabled")
+            self.log("The receiver of this clock cannot be asked: its status reports have no room for "
+                     "receiver data. Lock is judged by the PLL and the clock's own GPS flag.")
         self._show_receiver_rows(self.receiver['rows'])
         self.receiver_age.configure(text = "read just now")
         self._update_banner()
@@ -1601,7 +1622,7 @@ def build_parser():
         description = "Desktop window for Leo Bodnar GPS Reference Clocks (LBE-1418 family and Mini).")
     parser.add_argument('--version', action = 'version', version = "%(prog)s " + __version__)
     parser.add_argument('--simulate', nargs = '?', const = "normal", metavar = "KIND",
-                        help = "Use a simulated clock instead of hardware: normal (default), ublox7, nofix or mini")
+                        help = "Use a simulated clock instead of hardware: normal (default), ublox7, nofix, fw105 or mini")
     parser.add_argument('--smoke-test', action = 'store_true',
                         help = "Run a scripted check against a simulated clock and exit (for CI)")
     parser.add_argument('--require-hidapi', action = 'store_true',

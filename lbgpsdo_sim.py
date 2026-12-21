@@ -37,6 +37,8 @@ separated list of clocks:
     ublox7   dual output clock whose own GPS flag says "unlocked" although
              its receiver has a fix (seen on an LBE-1418 with a u-blox 7)
     nofix    dual output clock, receiver without fix, PLL locked
+    fw105    dual output clock on firmware 1.05: status reports of 2 bytes,
+             without room for receiver data, GPS and PLL locked
     mini     Mini GPS Reference Clock (single output)
 
 "1", "yes" and "true" mean "normal".
@@ -54,7 +56,12 @@ import lbgpsdo
 # for 10 MHz on output 1 and 25 MHz on output 2 come from the solver.
 DEFAULT_CONFIG = dict(out1 = True, out2 = True, level = 0, skew = 0, bw = 15)
 
-SCENARIOS = ( "normal", "ublox7", "nofix", "mini" )
+SCENARIOS = ( "normal", "ublox7", "nofix", "fw105", "mini" )
+
+# Length of the status reports on the interrupt endpoint: 64 bytes with
+# firmware 1.17, 2 bytes (loss count and status) with firmware 1.05.
+REPORT_LENGTH = 64
+REPORT_LENGTH_FW105 = 2
 
 # Time the simulated PLL needs to lock again after a PLL change.
 PLL_RELOCK_S = 1.5
@@ -98,7 +105,9 @@ class SimulatedClock(object):
         self.serial = "SIM%05d" % ( index + 1 )
         self.loss_count = 1
         self.receiver_fix = scenario != "nofix"
-        self.sat_flag = scenario in ( "normal", "mini" )
+        self.sat_flag = scenario in ( "normal", "fw105", "mini" )
+        self.release = 0x0105 if scenario == "fw105" else 0x0117
+        self.report_length = REPORT_LENGTH_FW105 if scenario == "fw105" else REPORT_LENGTH
         self.state = bytearray(60)
         self.pll_locked_at = 0.0   # running for a while: locked
         self.ubx = []
@@ -121,7 +130,7 @@ class SimulatedClock(object):
             'manufacturer_string': "Leo Bodnar (simulated)",
             'product_string':      "Mini GPS Reference Clock" if self.pid == 0x2211 else "GPS Reference Clock",
             'serial_number':       self.serial,
-            'release_number':      0x0117,
+            'release_number':      self.release,
         }
 
 
@@ -170,7 +179,9 @@ class SimulatedClock(object):
             elif cmd == 4:
                 self.state[2:21] = data[2:21]
                 self.pll_locked_at = time.monotonic() + PLL_RELOCK_S
-            elif cmd == 8:
+            elif cmd == 8 and self.report_length > 2:
+                # Firmware 1.05 has no room for the answers. What it does
+                # with the command is unknown; lbgpsdo never sends it there.
                 self._answer_ubx(data[2], data[3], data[4] | ( data[5] << 8 ))
             # 2 (identify) and 0x0a (stream enable) change no setting.
         return len(data)
@@ -180,11 +191,16 @@ class SimulatedClock(object):
         self._check_connected()
         with self.lock:
             if self.ubx:
-                return bytes([ self.loss_count, self._status() | 0x80 ]) + self.ubx.pop(0)
+                return self._report(self._status() | 0x80, self.ubx.pop(0))[:size]
         wait = REPORT_INTERVAL_S if timeout is None else min(REPORT_INTERVAL_S, timeout / 1000)
         time.sleep(wait)
         with self.lock:
-            return bytes([ self.loss_count, self._status() ])
+            return self._report(self._status())[:size]
+
+
+    def _report(self, status, data = b""):
+        # Reports have a fixed length; the rest after UBX data is padding.
+        return ( bytes([ self.loss_count, status ]) + data ).ljust(self.report_length, b"\0")
 
 
     def close(self):
@@ -200,6 +216,8 @@ class SimulatedClock(object):
             status |= 0x01
         if not pll:
             status |= 0x02
+        if self.scenario == "fw105":
+            status |= 0x0c      # as a real clock on 1.05 sends it; meaning unknown
         return status
 
 

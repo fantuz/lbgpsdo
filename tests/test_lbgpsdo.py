@@ -32,8 +32,9 @@ class FakeHidDevice(object):
     PLL command (write) after the report ID and command byte.
     """
 
-    def __init__(self, config = README_CONFIG, status = 0x00, loss = 1, frames = None):
+    def __init__(self, config = README_CONFIG, status = 0x00, loss = 1, frames = None, report_length = 64):
         self.state = bytearray(60)
+        self.report_length = report_length
         self.sent = []
         self.status = status
         self.loss = loss
@@ -77,7 +78,8 @@ class FakeHidDevice(object):
             return self.frames.pop(0)[:size]
         if self.status is None:
             return b""
-        return bytes([ self.loss, self.status ])
+        # 64 bytes as firmware 1.17 sends them, 2 for firmware 1.05.
+        return bytes([ self.loss, self.status ]).ljust(self.report_length, b"\0")[:size]
 
     def close(self):
         self.closed = True
@@ -808,7 +810,9 @@ def test_ubx_7_messages():
 def test_cli_gps_poll(fake, capsys, monkeypatch):
     monkeypatch.setattr(lbgpsdo.GPSDODevice, "POLL_MIN_WAIT_S", 0)
     frames = in_frames(UBXParser.frame(0x0a, 0x09, mon_hw(antenna = 3))) + in_frames(nav_pvt()) + in_frames(svinfo(( 28, 0x0d, 41 )))
-    dev = FakeHidDevice(status = 0x01, frames = frames)
+    # The status report read first shows room for receiver data (64 bytes).
+    status = bytes([ 1, 0x01 ]).ljust(64, b"\0")
+    dev = FakeHidDevice(status = 0x01, frames = [ status ] + frames)
     fake(( 0x2210, dev ))
     rc, out, _ = run(capsys, "gps", "--poll", "-t", "0.5")
     assert rc == 0 and "antenna: short, power on" in out and "sats  9" in out and "1 used" in out
@@ -816,3 +820,44 @@ def test_cli_gps_poll(fake, capsys, monkeypatch):
     # NAV-SVINFO was answered, so NAV-SAT is not asked for.
     assert dev.sent == [ bytes([ 0, 8, c, i, 0, 0 ]) + bytes(54)
                          for c, i in (( 0x0a, 4 ), ( 0x0a, 9 ), ( 1, 7 ), ( 1, 0x30 ), ( 1, 0x22 )) ]
+
+
+#
+# Firmware 1.05: status reports without room for receiver data (issue 16)
+#
+
+@pytest.mark.parametrize("length, expected", [ ( 64, True ), ( 2, False ) ])
+def test_receiver_data_judged_by_report_length(fake, length, expected):
+    fake(( 0x2210, FakeHidDevice(report_length = length) ))
+    with lbgpsdo.GPSDODevice.open() as d:
+        assert d.receiver_data() is expected
+        assert d.report_length == length
+
+
+def test_no_receiver_query_without_room_for_the_answer(fake, monkeypatch):
+    monkeypatch.setattr(lbgpsdo.time, "sleep", lambda s: None)
+    dev = FakeHidDevice(report_length = 2, status = 0x0c)
+    fake(( 0x2210, dev ))
+    with lbgpsdo.GPSDODevice.open() as d:
+        result = d.poll_gps_state(duration = 0.1)
+        assert result['receiver_data'] is False and result['messages'] == {}
+        assert result['status'] == { 'loss_count': 1, 'sat_lock': True, 'pll_lock': True }
+        rec = d.read_receiver()
+        assert rec['receiver_data'] is False and rec['fix_ok'] is None
+        assert lbgpsdo.receiver_text(rec).startswith("not asked: this clock cannot pass receiver data on")
+        assert lbgpsdo.lock_state(result['status'], rec) == \
+            { 'locked': True, 'gps_from': "clock flag", 'flag_disagrees': False }
+        for call in ( d.poll_gps_version, d.enable_gps_stream ):
+            with pytest.raises(lbgpsdo.GPSDONoReceiverData):
+                call()
+    assert dev.sent == []
+
+
+@pytest.mark.parametrize("argv", [ ( "gps", "--poll" ), ( "gps", "--version" ),
+                                   ( "gps", "--enable-stream", "--force" ), ( "gps", "--survey", "10" ) ])
+def test_cli_receiver_commands_refuse_short_reports(fake, capsys, argv):
+    dev = FakeHidDevice(report_length = 2)
+    fake(( 0x2210, dev ))
+    rc, out, err = run(capsys, *argv)
+    assert rc == 1 and "cannot be asked" in err and "status reports have 2 bytes" in err
+    assert dev.sent == []

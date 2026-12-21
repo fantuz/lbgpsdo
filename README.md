@@ -81,8 +81,9 @@ Debian and Ubuntu ship as `python3-tk`.
 
 Every command and the desktop app can run against a simulated clock instead
 of hardware: set the environment variable `LBGPSDO_SIMULATE` to `normal`,
-`ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix` or
-`mini`, or a comma separated list of them. Settings written to a simulated
+`ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix`,
+`fw105` (firmware 1.05, whose status reports have no room for receiver data)
+or `mini`, or a comma separated list of them. Settings written to a simulated
 clock live in memory only.
 
 ```
@@ -349,7 +350,10 @@ antenna status and clock accuracy, the way `gps --poll` does, but without the
 position. Both values are shown: the clock's flag and the receiver's fix.
 `--check` then counts a clock as locked when its PLL is locked and the
 receiver has a valid fix; if the receiver does not answer, the clock's flag
-decides as before. Use it on clocks whose GPS flag is wrong.
+decides as before. Use it on clocks whose GPS flag is wrong. A clock that
+cannot pass receiver data on (firmware 1.05, see
+[Which firmware passes receiver data on](#which-firmware-passes-receiver-data-on))
+is not asked: the receiver line says "not asked" and the clock's flag decides.
 
 ```
 $ ./lbgpsdo.py status --receiver --check
@@ -762,9 +766,26 @@ The Mini only streams GPS data after a vendor command sequence, which
 `--enable-stream` sends; `--version` requests the receiver version. These
 commands were documented by the [lbe-142x](https://github.com/bvernoux/lbe-142x)
 project from USB captures of the Mini's vendor tool. `--version` and `--poll`
-also work on the dual output GPS Reference Clock (LBE-1418). The stream is
-untested there and needs `--force`. A u-blox 7 does not know NAV-SAT, which is
-one of the streamed messages.
+also work on the dual output GPS Reference Clock (LBE-1418) with firmware
+1.17. The stream is untested there and needs `--force`. A u-blox 7 does not
+know NAV-SAT, which is one of the streamed messages.
+
+#### Which firmware passes receiver data on
+
+The receiver's answers travel in the clock's status reports, after the loss
+count and the status bits. The receiver commands (`--receiver`, `gps --poll`,
+`gps --version`, `gps --survey`, `selftest` and the window's receiver panel)
+were tested on an LBE-1418 with firmware 1.17 and a u-blox 7, whose status
+reports have 64 bytes. With firmware 1.05 the LBE-1418 sends status reports
+of 2 bytes, which leave no room for receiver data. What 1.05 does with a
+receiver query is unknown, so lbgpsdo never sends one there: it reads one
+status report first and asks the receiver only if the report is longer than
+2 bytes. On a clock with short reports, `gps --poll`, `--version`,
+`--enable-stream` and `--survey` stop with an error; `status`, `monitor` and
+`doctor --receiver`, `selftest` and the window say the receiver cannot be
+asked, and judge the lock by the PLL and the clock's own GPS flag. Other
+firmware versions and the Mini have not been checked; the same rule applies
+to them.
 
 #### SAT unlocked although the receiver has a fix
 
@@ -983,15 +1004,16 @@ were the same before and after.
 Windows 11 (x64), on a real LBE-1418 with firmware 1.05: the 0.4.0 download
 runs `list` and `status`, but every command that reads the clock's settings
 fails, and `doctor` reports missing permissions although there are none. Both
-are fixed in the source after 0.4.0. With the fix, `detail`, `backup`,
+are fixed in 0.4.1. With the fix, `detail`, `backup`,
 `monitor` and `doctor` have been run there from source, through a read-only
 stand-in for hidapi that makes the same Windows calls. Writing to a clock from
 Windows has not been tried.
 
 Firmware 1.05 of the LBE-1418 sends status reports of 2 bytes, without room
-for receiver data, where 1.17 has 64. So `--receiver`, `gps --poll` and
-`gps --survey` cannot get an answer from it, and none of them has been tried
-there.
+for receiver data, where 1.17 has 64. Since 0.4.1 lbgpsdo sends no receiver
+query to such a clock (see
+[Which firmware passes receiver data on](#which-firmware-passes-receiver-data-on));
+this was tested against the simulated clock, not yet on the real one.
 
 Desktop app: built and smoke tested by CI on Windows, macOS and Linux (x64 and
 Arm64) against the simulated clock. It uses the code paths of `status`,
