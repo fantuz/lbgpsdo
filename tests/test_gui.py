@@ -270,7 +270,9 @@ def test_simulated_clock_with_unreadable_settings(sim):
 # Sessions on the simulated clock
 #
 
-def test_write_backs_up_writes_and_reads_back(sim, backups):
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_write_backs_up_writes_and_reads_back(sim, backups, platform, monkeypatch):
+    monkeypatch.setattr(sys, "platform", platform)
     h = sim()
     s = session(h)
     try:
@@ -279,8 +281,14 @@ def test_write_backs_up_writes_and_reads_back(sim, backups):
                                           dict(out1 = True, out2 = True, f1 = 10000000, f2 = 27000000, level = 2))
         path = s.write(snap['config'], new)
         after = s.snapshot()
+        data, meta = gui.load_settings_file(path)
+        lbgpsdo.check_backup_target(meta, s.identity['serial'], s.identity['usb_id'])
+        restore, _, _ = gui.plan_config(after['config'], gui.config_with(after['config'], data))
+        assert s.write(after['config'], restore) != path
+        assert s.snapshot()['config'] == snap['config']
     finally:
         s.close()
+    assert after['freq']['fout1'] == snap['freq']['fout1']
     assert after['freq']['fout2'] == 27000000 and after['config']['level'] == 2
     with open(path) as f:
         saved = json.load(f)
@@ -539,3 +547,40 @@ def test_backup_dialog_cannot_cross_a_session_switch(sim, monkeypatch, tmp_path)
     finally:
         old.close()
         new.close()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_desktop_backup_survives_cli_roundtrip(sim, backups, tmp_path, monkeypatch, capsys, platform):
+    """Exercise both driver report layouts, using the same simulated clock throughout."""
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setenv("LBGPSDO_PRESETS", str(tmp_path / "presets"))
+    h = sim()
+    clock = h.clocks[0]
+    initial = bytes(clock.state)
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        backup = s.write(snap['config'], dict(snap['config'], level = 1))
+        assert [c[1] for c in clock.commands] == [3]  # drive only
+        assert s.snapshot()['config']['level'] == 1
+    finally:
+        s.close()
+
+    def checked(*args):
+        rc = lbgpsdo.main([*args, "--serial", clock.serial, "--json"])
+        captured = capsys.readouterr()
+        assert rc == 0, captured.err or captured.out
+        return json.loads(captured.out)
+
+    assert checked("preset", "save", "enabled")['ok']
+    assert checked("modify", "--disable-out2")['verified']
+    assert clock.state[0] == 1
+    assert checked("preset", "apply", "enabled", "-I", "-O")['verified']
+    assert clock.state[0] == 3
+    assert [c[1] for c in clock.commands] == [3, 1, 1]
+    before = bytes(clock.state)
+    assert not checked("restore", "-i", backup, "--pretend")['written']
+    assert bytes(clock.state) == before
+    assert checked("restore", "-i", backup)['verified']
+    assert bytes(clock.state) == initial
+    assert [c[1] for c in clock.commands] == [3, 1, 1, 3]

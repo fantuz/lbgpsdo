@@ -34,6 +34,10 @@ metadata and portable frequency presets remain usable.
 The automated tests simulate a classic Windows settings read with a zero
 report ID, an LBE-142x numbered report with ID `0x4B`, command failures,
 device changes during a batch and a clock change during desktop review.
+On simulated Linux and Windows report layouts, the desktop changes
+output 2 and restores its automatic backup. A second test moves between
+the desktop and CLI to check drive, output enables, a saved preset,
+preview and exact restoration of the original settings.
 The separate `lbe142x` CLI refuses device access when `LBGPSDO_SIMULATE`
 is set. The automated LBE-142x tests use an in-memory USB fixture.
 A simulator cannot validate USB driver behaviour, physical signal level
