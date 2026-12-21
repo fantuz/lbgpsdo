@@ -383,6 +383,9 @@ class FakeCython142x(object):
     def open_path(self, path):
         assert path == b"/dev/hidraw7"
 
+    def get_serial_number_string(self):
+        return "SN7"
+
     def send_feature_report(self, data):
         return self.dev.send_feature_report(data)
 

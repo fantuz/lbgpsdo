@@ -33,6 +33,7 @@ class FakeHidDevice(object):
     """
 
     def __init__(self, config = README_CONFIG, status = 0x00, loss = 1, frames = None, report_length = 64):
+        self.serial = "G00000"
         self.state = bytearray(60)
         self.report_length = report_length
         self.sent = []
@@ -480,6 +481,7 @@ def test_restore_verify_mismatch(fake, nosleep, tmp_path, capsys):
     class Stubborn(FakeHidDevice):
         def send_feature_report(self, data):
             self.sent.append(bytes(data))     # accepts but ignores commands
+            return len(data)
     dev = Stubborn()
     fake(( 0x2210, dev ))
     rc, out, err = run(capsys, "compute", "-I", "-O", "--f1", "10e6")
@@ -607,6 +609,9 @@ class FakeCythonDevice(object):
 
     def open_path(self, path):
         assert path == b"/dev/hidraw0"
+
+    def get_serial_number_string(self):
+        return self.dev.serial
 
     def send_feature_report(self, data):
         return self.dev.send_feature_report(data)
@@ -861,3 +866,114 @@ def test_cli_receiver_commands_refuse_short_reports(fake, capsys, argv):
     rc, out, err = run(capsys, *argv)
     assert rc == 1 and "cannot be asked" in err and "status reports have 2 bytes" in err
     assert dev.sent == []
+
+
+@pytest.mark.parametrize("serial", [ None, "", "0000000000", "   ", " 000", "G\n123", "bad/path", "A B", "A" * 41 ])
+def test_unknown_serial_keeps_reads_but_blocks_commands(fake, monkeypatch, serial):
+    dev = FakeHidDevice()
+    backend = fake(( 0x2210, dev ))
+    desc = next(backend.enumerate())
+    if serial is None:
+        desc.pop('serial_number')
+    else:
+        desc['serial_number'] = serial
+    dev.serial = serial
+    monkeypatch.setattr(backend, "enumerate", lambda: [ desc ])
+    with lbgpsdo.GPSDODevice.open() as d:
+        assert d.read_config() == README_CONFIG
+        assert d.read_status()['sat_lock']
+        d.update(level = 3)
+        for change in ( d.write, lambda: d.identify(1), d.enable_gps_stream ):
+            with pytest.raises(lbgpsdo.GPSDOIdentityError, match="serial"):
+                change()
+        d.poll_gps_version()
+        assert [ c[1] for c in dev.sent ] == [ 8 ]   # read-only UBX version poll
+
+
+@pytest.mark.parametrize("fault", [ "duplicate", "case-collision", "path", "serial", "model", "handle", "scan" ])
+def test_recheck_identity_even_with_explicit_path(fake, monkeypatch, fault):
+    dev = FakeHidDevice()
+    backend = fake(( 0x2210, dev ))
+    desc = next(backend.enumerate())
+    with lbgpsdo.GPSDODevice.open(device = "/dev/hidraw0") as d:
+        new = [ desc ]
+        if fault == "duplicate":
+            new.append(dict(desc, path = b"/dev/hidraw1"))
+        elif fault == "case-collision":
+            new.append(dict(desc, path = b"/dev/hidraw1", serial_number = desc['serial_number'].lower()))
+        elif fault == "path":
+            desc['path'] = b"/dev/hidraw1"
+        elif fault == "serial":
+            desc['serial_number'] = "OTHER"
+        elif fault == "model":
+            desc['product_id'] = 0x2211
+        elif fault == "handle":
+            dev.serial = "OTHER"
+        def scan():
+            if fault == "scan":
+                raise OSError("device unavailable")
+            return new
+        monkeypatch.setattr(backend, "enumerate", scan)
+        with pytest.raises(lbgpsdo.GPSDOIdentityError):
+            d.identify(1)
+    assert dev.sent == []
+
+
+@pytest.mark.parametrize("result", [ "short", "lost", "unknown" ])
+def test_uncertain_write_not_replayed(fake, monkeypatch, result):
+    dev = FakeHidDevice()
+    fake(( 0x2210, dev ))
+    def uncertain(data):
+        dev.sent.append(data)
+        if result == "lost":
+            raise OSError("unplugged")
+        return None if result == "unknown" else 17
+    monkeypatch.setattr(dev, "send_feature_report", uncertain)
+    with lbgpsdo.GPSDODevice.open() as d:
+        d.update(**README_CONFIG)
+        with pytest.raises(lbgpsdo.GPSDODeviceError, match="Read back"):
+            d.write(overwrite = True)
+    assert len(dev.sent) == 1
+
+
+def test_foreign_backup_requires_explicit_same_model_target(fake, capsys, tmp_path, monkeypatch):
+    dev = FakeHidDevice()
+    fake(( 0x2210, dev ))
+    path = tmp_path / "other.json"
+    data = dict(README_CONFIG, level = 3, meta = dict(serial = "OTHER", usb_id = "1dd2:2210"))
+    path.write_text(json.dumps(data))
+    argv = [ "restore", "-i", str(path), "--json" ]
+    assert run(capsys, *argv, "--pretend")[0] == 0
+    assert run(capsys, *argv, "--no-verify")[0] == 2
+    assert run(capsys, *argv, "--allow-different-clock")[0] == 2
+    assert run(capsys, "analyze", "-i", str(path), "-O")[0] == 2
+    monkeypatch.setenv("LBGPSDO_PRESETS", str(tmp_path))
+    assert run(capsys, "preset", "apply", "other", "-I", "-O")[0] == 2
+    assert dev.sent == []
+    target = [ "--allow-different-clock", "--serial", "G00000" ]
+    data['meta']['usb_id'] = "1dd2:2211"
+    path.write_text(json.dumps(data))
+    assert run(capsys, *argv, *target)[0] == 2 and dev.sent == []
+    data['meta']['usb_id'] = "1dd2:2210"
+    path.write_text(json.dumps(data))
+    rc, out, _ = run(capsys, *argv, *target)
+    assert rc == 0 and json.loads(out)['verified']
+    assert [ c[1] for c in dev.sent ] == [ 3 ]
+
+
+def test_windows_classic_modify_readback(windows, capsys):
+    dev = windows(FakeWindowsDevice())
+    rc, out, _ = run(capsys, "modify", "--disable-out2", "--json")
+    assert rc == 0 and json.loads(out)['verified']
+    assert len(dev.sent) == 1 and len(dev.sent[0]) == 60 and dev.sent[0][:2] == b"\x00\x01"
+
+
+@pytest.mark.parametrize("report", [ b"", bytes(19), b"\x4b" + bytes(60) ])
+def test_windows_bad_settings_fail_closed(windows, monkeypatch, report):
+    dev = windows(FakeWindowsDevice())
+    monkeypatch.setattr(dev, "get_feature_report", lambda *args: report)
+    with lbgpsdo.GPSDODevice.open() as d:
+        d.update(**README_CONFIG)
+        with pytest.raises(lbgpsdo.GPSDODeviceError, match="report"):
+            d.write()
+    assert not dev.sent

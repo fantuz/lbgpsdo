@@ -131,7 +131,10 @@ serial number and the time. *File > Open the backups folder* opens it.
 *File > Back up settings to a file…* saves the current settings anywhere.
 *File > Restore settings from a file…* loads a backup (from the window or from
 `lbgpsdo backup`) or a frequency preset, and writes it through the same review,
-backup and read-back steps. `lbgpsdo restore -i FILE` loads the same files.
+backup and read-back steps. A backup for another clock is refused.
+See [clock identity and replacement clocks](clock-safety.md) for the
+migration option in the CLI. If a clock changes while the confirmation
+dialog is open, review the change again on the intended clock.
 
 Presets are the ones of `lbgpsdo preset list`, including your own in
 `~/.config/lbgpsdo/presets`. A frequency preset fills in *Change settings*; a

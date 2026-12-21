@@ -197,7 +197,7 @@ class GPSDODevice(object):
         if isinstance(device, str):
             device = device.encode()
         for d in cls.enumerate():
-            if serial is not None and serial != d['serial_number']:
+            if serial is not None and serial != d.get('serial_number'):
                 continue
             if device is not None and device != d['path']:
                 continue
@@ -242,7 +242,7 @@ class GPSDODevice(object):
         self.pid           =  dinfo['product_id']
         self.manufacturer  =  dinfo['manufacturer_string']
         self.product       =  dinfo['product_string']
-        self.serial        =  dinfo['serial_number']
+        self.serial        =  dinfo.get('serial_number')
         self.version_major = (dinfo['release_number'] & 0xff00) >> 8
         self.version_minor =  dinfo['release_number'] & 0x00ff
         self.firmware      =  firmware_version(dinfo['release_number'])
@@ -260,7 +260,11 @@ class GPSDODevice(object):
                          "into /etc/udev/rules.d, reload udev and replug the device.")
             raise GPSDODeviceError(text)
 
-        self.read()
+        try:
+            self.read()
+        except Exception:
+            self.close()
+            raise
 
 
     def close(self):
@@ -302,7 +306,11 @@ class GPSDODevice(object):
         buf = bytearray(60)
         buf[0] = opcode
         buf[offset:offset + len(payload)] = payload
-        self._transfer("Sending a command", "send_feature_report", bytes(buf))
+        import lbgpsdo
+        try:
+            lbgpsdo._send_change(self, _hid(), buf)
+        except lbgpsdo.GPSDODeviceError as e:
+            raise GPSDODeviceError(str(e)) from e
         time.sleep(self.COMMAND_DELAY)
 
 
@@ -317,6 +325,9 @@ class GPSDODevice(object):
         buf = self._transfer("Reading the status", "get_feature_report", _STATUS_REPORT, 60)
         if len(buf) < 21:
             raise GPSDODeviceError("Short status report from %s (%d bytes)" % ( self.path, len(buf) ))
+
+        if buf[0] != _STATUS_REPORT:
+            raise GPSDODeviceError("Unexpected status report ID from %s (expected 0x4B)" % self.path)
 
         status = buf[1]
         self.raw_status = status
@@ -812,7 +823,7 @@ def _emit_json(data):
 
 def command_list(args):
     devices = [ { 'usb_id': "%04x:%04x" % ( d['vendor_id'], d['product_id'] ),
-                  'path': d['path'].decode(), 'serial': d['serial_number'],
+                  'path': d['path'].decode(), 'serial': d.get('serial_number'),
                   'product': d['product_string'], 'model': MODELS[d['product_id']]['name'] }
                 for d in GPSDODevice.enumerate() ]
     if args.json:

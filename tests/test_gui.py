@@ -456,3 +456,58 @@ def test_window_smoke_test_under_xvfb():
     result = subprocess.run([ "xvfb-run", "-a", sys.executable, os.path.join(ROOT, "lbgpsdo_gui.py"), "--smoke-test" ],
                             capture_output = True, text = True, timeout = 120)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_session_refuses_changed_identity_before_backup(sim, backups):
+    h = sim()
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        h.clocks[0].serial = "0000000000"
+        with pytest.raises(lbgpsdo.GPSDOIdentityError):
+            s.write(snap['config'], dict(snap['config'], level = 3))
+        assert s.snapshot()['config'] == snap['config']
+        assert not h.clocks[0].commands and not backups.exists()
+    finally:
+        s.close()
+
+
+def test_foreign_restore_never_reaches_desktop_review(sim, tmp_path):
+    h = sim()
+    app = object.__new__(gui.App)
+    app.session = session(h)
+    errors = []
+    app.show_error = lambda title, msg: errors.append(msg)
+    try:
+        file = tmp_path / "foreign.json"
+        file.write_text(json.dumps(dict(level = 2, meta = dict(serial = "OTHER"))))
+        app.restore_file(str(file))
+        assert len(errors) == 1 and "another clock" in errors[0]
+        assert not h.clocks[0].commands
+    finally:
+        app.session.close()
+
+
+def test_review_cannot_cross_a_session_switch(sim):
+    from types import SimpleNamespace
+    h = sim("normal", "normal")
+    old, new = session(h), session(h, 1)
+    try:
+        app = object.__new__(gui.App)
+        app._plan_source = None
+        app._plan_session = app.session = old
+        app.snapshot = old.snapshot()
+        app._plan_base = config = app.snapshot['config']
+        app.write_button = SimpleNamespace(configure = lambda **kw: None)
+        app.log = lambda text: None
+        calls = []
+        app.submit = lambda *args: calls.append(args)
+        def swap(*args):
+            app.session = new
+            return True
+        app.confirm = swap
+        app._on_plan(True, gui.plan_config(config, dict(config, level = 3)))
+        assert app.session is new and not calls
+    finally:
+        old.close()
+        new.close()

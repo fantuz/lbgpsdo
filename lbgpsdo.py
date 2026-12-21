@@ -106,6 +106,11 @@ class _CythonHidapiDevice:
         return result
 
 
+    @property
+    def serial(self):
+        return self.device.get_serial_number_string()
+
+
     def send_feature_report(self, data):
         return self._check(self.device.send_feature_report(data))
 
@@ -142,6 +147,52 @@ class GPSDODeviceError(RuntimeError):
     Exception raised when a device cannot be found, opened or accessed.
     """
 
+
+
+class GPSDOIdentityError(GPSDODeviceError):
+    """The open handle cannot be matched to one clock."""
+
+
+def _verify_identity(clock, backend):
+    """Check the selection and the open HID handle before each mutating command.
+
+    A path can be reused. The enumeration can also change between the first
+    and last commands in a batch. Never reopen a path to retry a write.
+    """
+    serial = clock.serial
+    if (not isinstance(serial, str) or not serial.strip("0") or len(serial) > 40 or
+            not serial.isascii() or not serial.isprintable() or any(c in serial for c in " /\\")):
+        raise GPSDOIdentityError("Clock has no usable USB serial. Keep it read-only and check its identity.")
+    try:
+        matches = []
+        for d in backend.enumerate():
+            other = d.get('serial_number')
+            if d.get('vendor_id') == USB_VENDOR_ID and isinstance(other, str) and other.casefold() == serial.casefold():
+                matches.append(d)
+                if len(matches) == 2:
+                    break
+        opened = clock.device.serial
+    except Exception as e:
+        raise GPSDOIdentityError("Cannot verify the open clock's USB serial: %s. "
+                                 "Check the clock before retrying." % e) from e
+    if len(matches) > 1:
+        raise GPSDOIdentityError("Duplicate USB serial. A device path cannot disambiguate the clocks for changes.")
+    if (not matches or matches[0].get('serial_number') != serial or
+            matches[0].get('path') != clock.path.encode() or
+            matches[0].get('product_id') != clock.pid or opened != serial):
+        raise GPSDOIdentityError("USB clock identity changed. Stop and check the selected clock and its settings.")
+
+
+def _send_change(clock, backend, data):
+    _verify_identity(clock, backend)
+    # A failed transfer may already have reached the device. Never replay it.
+    try:
+        count = clock.device.send_feature_report(bytes(data))
+        if not isinstance(count, int) or count < len(data):
+            raise OSError("incomplete transfer (%r of %d bytes)" % ( count, len(data) ))
+    except Exception as e:
+        raise GPSDODeviceError("Sending a command failed: %s. The clock may have changed. "
+                               "Read back its settings before retrying." % e) from e
 
 
 class GPSDONotFound(GPSDODeviceError, ValueError):
@@ -1545,7 +1596,7 @@ class GPSDODevice(GPSDO):
             device = device.encode()
 
         for d in cls.enumerate():
-            if serial is not None and serial != d['serial_number']:
+            if serial is not None and serial != d.get('serial_number'):
                 continue
             if device is not None and device != d['path']:
                 continue
@@ -1626,7 +1677,7 @@ class GPSDODevice(GPSDO):
         self.pid           =  dinfo['product_id']
         self.manufacturer  =  dinfo['manufacturer_string']
         self.product       =  dinfo['product_string']
-        self.serial        =  dinfo['serial_number']
+        self.serial        =  dinfo.get('serial_number')
         self.version_major = (dinfo['release_number'] & 0xff00) >> 8
         self.version_minor =  dinfo['release_number'] & 0x00ff
         self.firmware      =  firmware_version(dinfo['release_number'])
@@ -1644,7 +1695,7 @@ class GPSDODevice(GPSDO):
             raise GPSDODeviceError(_open_error_text(self.path, e))
 
 
-    # Transfers are retried this many times before an error is raised. The
+    # Reads are retried this many times before an error is raised. The
     # firmware occasionally answers a request with a protocol error when it
     # is busy, e.g. right after a configuration change.
     RETRIES = 3
@@ -1668,7 +1719,7 @@ class GPSDODevice(GPSDO):
 
 
     def _send(self, buf):
-        self._transfer("Sending a command", "send_feature_report", bytes(buf))
+        _send_change(self, _hid(), buf)
 
 
     def _get(self, report_id, size):
@@ -1678,7 +1729,10 @@ class GPSDODevice(GPSDO):
             # and the answer starts with that byte. The clock's reports are
             # not numbered, so the ID is 0. (With another ID hidapi leaves
             # out the last byte of the answer.)
-            return self._transfer(what, "get_feature_report", 0, size + 1)[1:]
+            buf = self._transfer(what, "get_feature_report", 0, size + 1)
+            if not buf or buf[0] != 0:
+                raise GPSDODeviceError("Missing or unexpected Windows settings report ID on %s" % self.path)
+            return buf[1:]
         return self._transfer(what, "get_feature_report", report_id, size)
 
 
@@ -1812,6 +1866,8 @@ class GPSDODevice(GPSDO):
         """
 
         buf = self._get(9, 60)
+        if len(buf) < 21:
+            raise GPSDODeviceError("Short settings report from %s (%d bytes)" % ( self.path, len(buf) ))
 
         result = {}
         result['out1']   = bool(buf[0] & self.OUTPUT1)
@@ -1974,7 +2030,7 @@ class GPSDODevice(GPSDO):
 
     def backup_meta(self):
         """
-        Device details stored with a backup, for reference only.
+        Device details stored with a backup, including its target identity.
         """
 
         freq = self.freqplan()[0]
@@ -2179,7 +2235,9 @@ class GPSDODevice(GPSDO):
         buf[0] = 0 # Report ID must be zero
         buf[1] = self._COMMAND_UBX_WRAP
         buf[2:6] = [ msg_class, msg_id, 0x00, 0x00 ]
-        self._send(buf)
+        # Only zero-payload polls are diagnostic. Enabling a stream or
+        # sending a non-empty UBX configuration goes through _send().
+        self._transfer("Polling the receiver", "send_feature_report", bytes(buf))
 
 
     def read_gps(self, duration = 3.0, callback = None, until = None):
@@ -2853,7 +2911,7 @@ def doctor(receiver = False):
 
     for dinfo in devices:
         path = dinfo['path'].decode()
-        name = "device %s (%s)" % ( dinfo['serial_number'], path )
+        name = "device %s (%s)" % ( dinfo.get('serial_number'), path )
         if _access_denied(path):
             try:
                 import grp
@@ -2884,7 +2942,7 @@ def doctor(receiver = False):
                 detail = receiver_text(rec)
                 if ls['flag_disagrees']:
                     detail += "; " + FLAG_DISAGREES_TEXT
-                add("receiver %s" % dinfo['serial_number'], "ok" if rec.get('fix_ok') else "warn", detail)
+                add("receiver %s" % dinfo.get('serial_number'), "ok" if rec.get('fix_ok') else "warn", detail)
         except GPSDODeviceError as e:
             add(name, "fail", str(e))
 
@@ -3428,7 +3486,7 @@ def command_list(args):
         {
             'usb_id':  "%04x:%04x" % ( d['vendor_id'], d['product_id'] ),
             'path':    d['path'].decode(),
-            'serial':  d['serial_number'],
+            'serial':  d.get('serial_number'),
             'product': d['product_string'],
             'model':   MODELS.get(d['product_id'], "unknown"),
         })
@@ -3530,20 +3588,29 @@ def _store_config(d, path, ignore_freq_limits):
         _write_json_atomic(path, data)
 
 
-def _load_config(fileobj, d = None):
-    """
-    Read a configuration file. Warn on stderr if it was saved from another
-    device than `d`.
-    """
+def check_backup_target(meta, serial, usb_id, migrate = False):
+    """Guard device-bound files while retaining portable, older configurations."""
+    if not isinstance(meta, dict):
+        raise GPSDOConfigurationException({ 'file': "Invalid backup metadata." })
+    if 'usb_id' in meta and meta['usb_id'] != usb_id:
+        raise GPSDOConfigurationException({ 'file': "Backup is for a different USB model." })
+    if 'serial' in meta and meta['serial'] != serial and not (migrate and meta.get('usb_id') == usb_id):
+        raise GPSDOConfigurationException({
+            'file': "Backup belongs to another clock. For an intentional same-model migration, "
+                    "use restore --serial TARGET --allow-different-clock."
+        })
+
+
+def _load_config(fileobj, d = None, migrate = False):
+    """Read a configuration file and check its identity when writing to a clock."""
 
     try:
         data = json.load(fileobj)
     except ValueError as e:
         raise GPSDOConfigurationException({ 'file': "%s is not valid JSON: %s" % ( getattr(fileobj, 'name', "input"), e ) })
     config = config_from_json(data)
-    meta = data.get('meta') if isinstance(data.get('meta'), dict) else {}
-    if isinstance(d, GPSDODevice) and meta.get('serial') not in ( None, d.serial ):
-        sys.stderr.write("Note: this configuration was saved from device %s, writing it to %s.\n" % ( meta['serial'], d.serial ))
+    if isinstance(d, GPSDODevice):
+        check_backup_target(data.get('meta', {}), d.serial, "%04x:%04x" % ( d.vid, d.pid ), migrate)
     return config
 
 
@@ -3557,9 +3624,11 @@ def command_backup(args):
 
 
 def command_restore(args):
+    if args.allow_different_clock and not args.serial:
+        raise GPSDOConfigurationException({ 'serial': "--allow-different-clock requires the target --serial." })
     with GPSDODevice.open(serial = args.serial, device = args.device) as d:
         d.read()
-        d.update(**_load_config(args.input_file, d))
+        d.update(**_load_config(args.input_file, None if args.pretend else d, args.allow_different_clock))
         if not args.json:
             sys.stdout.write(d.infotext(show_status = False, show_freq = args.show_freq))
         result = _write_device(d, args)
@@ -3590,7 +3659,7 @@ def _analyze_like(args, apply):
         if args.input_device:
             d.read()
         elif args.input_file:
-            d.update(**_load_config(args.input_file, d))
+            d.update(**_load_config(args.input_file, d if not getattr(args, "pretend", False) else None))
 
         extra = apply(d) or {}
 
@@ -3681,7 +3750,11 @@ def command_preset(args):
         return 0
 
     # apply
-    return _analyze_like(args, lambda d: apply_preset(d, preset))
+    def apply(d):
+        if args.output_device and not args.pretend:
+            check_backup_target(preset.get('meta', {}), d.serial, "%04x:%04x" % ( d.vid, d.pid ))
+        apply_preset(d, preset)
+    return _analyze_like(args, apply)
 
 
 def command_gps(args):
@@ -4135,6 +4208,9 @@ def build_parser():
     parser_add_input(parser_restore, required = True)
     parser_add_verify(parser_restore)
     parser_add_json(parser_restore)
+    parser_restore.add_argument(
+        '--allow-different-clock', action = 'store_true',
+        help = "Allow a different backup serial for a same-model migration. Requires the target --serial.")
     parser_restore.set_defaults(func = command_restore)
 
 

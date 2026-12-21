@@ -21,6 +21,7 @@ class Fake142x(object):
 
     def __init__(self, pid):
         self.pid = pid
+        self.serial = "SN0"
         self.spec = lbe142x.MODELS[pid]
         self.sent = []
         self.sat = self.pll = self.ant = True
@@ -233,3 +234,63 @@ def test_open_error_gives_udev_advice_only_with_device_nodes(fake, monkeypatch, 
     with pytest.raises(lbe142x.GPSDODeviceError) as e:
         lbe142x.GPSDODevice.open()
     assert "open failed" in str(e.value) and ( "udev" in str(e.value) ) == udev
+
+
+@pytest.mark.parametrize("pid", [ 0x2443, 0x2444, 0x226f ])
+def test_windows_numbered_report_and_readback(fake, monkeypatch, pid):
+    dev = Fake142x(pid)
+    fake(dev)
+    monkeypatch.setattr(lbe142x.sys, "platform", "win32")
+    get = dev.get_feature_report
+    requests = []
+    def numbered(report, size):
+        requests.append(( report, size ))
+        return get(report, size)
+    monkeypatch.setattr(dev, "get_feature_report", numbered)
+    with lbe142x.GPSDODevice.open() as d:
+        assert d.f1 == 10000000 and d.pll_lock
+        assert d.modify(f1 = 12000000) == {}
+    assert requests == [ ( 0x4b, 60 ), ( 0x4b, 60 ) ]
+    assert len(dev.sent) == 1 and dev.sent[0][0] == dev.spec['set_f_temp'][1]
+
+
+@pytest.mark.parametrize("bad", [ b"", b"\x4b" + bytes(19), b"\x00\x4b" + bytes(58) ])
+def test_malformed_numbered_report_closes_handle(fake, monkeypatch, bad):
+    dev = Fake142x(0x2444)
+    fake(dev)
+    monkeypatch.setattr(lbe142x.sys, "platform", "win32")
+    monkeypatch.setattr(dev, "get_feature_report", lambda *args: bad)
+    closed = []
+    monkeypatch.setattr(dev, "close", lambda: closed.append(True))
+    with pytest.raises(lbe142x.GPSDODeviceError, match="report"):
+        lbe142x.GPSDODevice.open()
+    assert closed == [ True ] and not dev.sent
+
+
+@pytest.mark.parametrize("serial", [ "", "0000000000", "WRONG" ])
+def test_142x_identity_failure_keeps_status_available(fake, serial):
+    dev = Fake142x(0x2444)
+    dev.serial = serial
+    fake(dev)
+    with lbe142x.GPSDODevice.open() as d:
+        assert d.read()['status']['locked']
+        with pytest.raises(lbe142x.GPSDODeviceError):
+            d.modify(f1 = 12000000, verify = False)
+        with pytest.raises(lbe142x.GPSDODeviceError):
+            d.identify()
+    assert not dev.sent
+
+
+def test_142x_rechecks_each_command(fake, monkeypatch):
+    dev = Fake142x(0x2444)
+    fake(dev)
+    send = dev.send_feature_report
+    def unplug(data):
+        n = send(data)
+        dev.serial = "OTHER"
+        return n
+    monkeypatch.setattr(dev, "send_feature_report", unplug)
+    with lbe142x.GPSDODevice.open() as d:
+        with pytest.raises(lbe142x.GPSDODeviceError, match="identity changed"):
+            d.modify(f1 = 12000000, f2 = 27000000)
+    assert len(dev.sent) == 1 and dev.f1 == 12000000 and dev.f2 == 25000000
