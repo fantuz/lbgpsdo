@@ -280,9 +280,10 @@ def test_selftest_fails_when_settings_reads_differ(sim, capsys, monkeypatch):
     assert rc == 1 and "[FAIL] settings" in out and "skew" in out
 
 
-def test_selftest_warns_about_zero_serial(sim, capsys):
+@pytest.mark.parametrize("serial", [None, "", "0", "0000000000"])
+def test_selftest_warns_about_zero_serial(sim, capsys, serial):
     h = sim("normal")
-    h.clocks[0].serial = "0000000000"
+    h.clocks[0].serial = serial
     rc, out, _ = run(capsys, "selftest", "--reports", "2")
     assert "[WARN] device" in out and "no serial number" in out
 

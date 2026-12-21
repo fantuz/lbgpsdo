@@ -81,12 +81,13 @@ $ pip install -r requirements.txt
 The desktop app (`lbgpsdo_gui.py`, `lbgpsdo-gui`) also needs tkinter, which
 Debian and Ubuntu ship as `python3-tk`.
 
-Every command and the desktop app can run against a simulated clock instead
-of hardware: set the environment variable `LBGPSDO_SIMULATE` to `normal`,
+The classic `lbgpsdo` commands and desktop app can simulate a clock.
+Set the environment variable `LBGPSDO_SIMULATE` to `normal`,
 `ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix`,
 `fw105` (firmware 1.05, whose status reports have no room for receiver data)
 or `mini`, or a comma separated list of them. Settings written to a simulated
-clock live in memory only.
+clock live in memory only. The separate `lbe142x` CLI refuses device access
+while this variable is set because it has no simulator.
 
 ```
 $ LBGPSDO_SIMULATE=ublox7 ./lbgpsdo.py status

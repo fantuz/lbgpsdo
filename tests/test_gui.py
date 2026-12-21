@@ -511,3 +511,31 @@ def test_review_cannot_cross_a_session_switch(sim):
     finally:
         old.close()
         new.close()
+
+
+def test_backup_dialog_cannot_cross_a_session_switch(sim, monkeypatch, tmp_path):
+    h = sim("normal", "mini")
+    old, new = session(h), session(h, 1)
+    try:
+        app = object.__new__(gui.App)
+        app.root = None
+        app.busy = lambda: False
+        calls = []
+        app.submit = lambda *args: calls.append(args)
+        from types import SimpleNamespace
+        def select(**kwargs):
+            app.session = replacement
+            return str(tmp_path / "settings.json")
+        dialog = SimpleNamespace(asksaveasfilename = select)
+        monkeypatch.setattr(gui, 'filedialog', dialog, raising = False)
+        for replacement in (None, new, old):
+            app.session = old
+            app.backup_to_file()
+        assert calls == [ ( 'backup', old.save_backup, str(tmp_path / "settings.json") ) ]
+        h.clocks[0].serial = "OTHER"
+        with pytest.raises(lbgpsdo.GPSDOIdentityError):
+            old.save_backup(str(tmp_path / "settings.json"))
+        assert not (tmp_path / "settings.json").exists()
+    finally:
+        old.close()
+        new.close()

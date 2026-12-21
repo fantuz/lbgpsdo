@@ -977,3 +977,53 @@ def test_windows_bad_settings_fail_closed(windows, monkeypatch, report):
         with pytest.raises(lbgpsdo.GPSDODeviceError, match="report"):
             d.write()
     assert not dev.sent
+
+
+def test_foreign_preset_cannot_be_relabelled(fake, monkeypatch, capsys, tmp_path):
+    dev = FakeHidDevice()
+    fake(( 0x2210, dev ))
+    monkeypatch.setenv("LBGPSDO_PRESETS", str(tmp_path))
+    meta = dict(serial = "OTHER", usb_id = "1dd2:2211")
+    preset = dict(README_CONFIG, meta = dict(meta, fout1 = 1))
+    (tmp_path / "other.json").write_text(json.dumps(preset))
+    target = tmp_path / "planned.json"
+    with lbgpsdo.GPSDODevice.open() as d:
+        with pytest.raises(lbgpsdo.GPSDOConfigurationException):
+            lbgpsdo.apply_preset(d, preset)
+    cmd = [ "preset", "apply", "other", "-o", str(target) ]
+    assert run(capsys, *cmd, "-I")[0] == 2
+    assert not target.exists()
+    assert run(capsys, *cmd)[0] == 0
+    assert json.loads(target.read_text())['meta'] == meta
+    copy = tmp_path / "copy.json"
+    assert run(capsys, "analyze", "-i", str(target), "-o", str(copy))[0] == 0
+    assert json.loads(copy.read_text())['meta'] == meta
+    assert run(capsys, "restore", "-i", str(copy))[0] == 2
+    assert not dev.sent
+
+
+def test_changed_handle_cannot_label_backup(fake, tmp_path, capsys, monkeypatch):
+    dev = FakeHidDevice()
+    fake(( 0x2210, dev ))
+    dev.serial = "OTHER"
+    path = tmp_path / "saved.json"
+    monkeypatch.setenv("LBGPSDO_PRESETS", str(tmp_path))
+    assert run(capsys, "backup", "-o", str(path))[0] == 1
+    assert run(capsys, "preset", "save", "saved")[0] == 1
+    assert not dev.sent and not path.exists()
+
+
+def test_metrics_with_missing_and_valid_serials(fake, monkeypatch):
+    backend = fake(( 0x2210, FakeHidDevice() ), ( 0x2210, FakeHidDevice() ))
+    devices = list(backend.enumerate())
+    del devices[0]['serial_number']
+    monkeypatch.setattr(backend, 'enumerate', lambda: devices)
+    monitor = lbgpsdo.Monitor()
+    try:
+        samples, _ = monitor.sample()
+        assert len(samples) == 2
+        text = monitor.prometheus()
+        assert 'lbgpsdo_up{serial="G00001"} 1' in text
+        assert text.count('lbgpsdo_up{') == 2
+    finally:
+        monitor.close()

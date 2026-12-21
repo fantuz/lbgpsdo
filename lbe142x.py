@@ -1038,6 +1038,8 @@ def main(argv = None):
         return 0
     json_mode = getattr(args, 'json', False)
     try:
+        if os.environ.get("LBGPSDO_SIMULATE"):
+            raise GPSDODeviceError("LBGPSDO_SIMULATE supports classic clocks only. No LBE-142x device was opened.")
         return args.func(args)
     except GPSDOParameterError as e:
         if json_mode:

@@ -294,3 +294,12 @@ def test_142x_rechecks_each_command(fake, monkeypatch):
         with pytest.raises(lbe142x.GPSDODeviceError, match="identity changed"):
             d.modify(f1 = 12000000, f2 = 27000000)
     assert len(dev.sent) == 1 and dev.f1 == 12000000 and dev.f2 == 25000000
+
+
+@pytest.mark.parametrize("argv", [ ["list"], ["monitor"], ["modify", "--f1", "12000000"] ])
+def test_classic_simulation_never_opens_a_real_clock(monkeypatch, capsys, argv):
+    monkeypatch.setenv("LBGPSDO_SIMULATE", "normal")
+    monkeypatch.setattr(lbe142x, "_hid", lambda: pytest.fail("unexpected HID access"))
+    monkeypatch.setattr(lbe142x, "find_nmea_port", lambda _: pytest.fail("unexpected port access"))
+    rc, _, err = run(capsys, *argv)
+    assert rc == 1 and "LBGPSDO_SIMULATE" in err

@@ -387,6 +387,7 @@ def write_backup(device, config, path = None, reason = None):
     :returns: Path of the file.
     """
 
+    lbgpsdo._verify_identity(device, lbgpsdo._hid())
     data = { k: config[k] for k in CONFIG_KEYS }
     meta = \
     {
@@ -1372,12 +1373,13 @@ class App(object):
     def backup_to_file(self):
         if not self.session or self.busy():
             return
-        name = "%s-%s.json" % ( re.sub(r"[^A-Za-z0-9_-]+", "_", self.session.identity['serial'] or "") or "clock",
+        session = self.session
+        name = "%s-%s.json" % ( re.sub(r"[^A-Za-z0-9_-]+", "_", session.identity['serial'] or "") or "clock",
                                 time.strftime("%Y%m%d-%H%M%S") )
         path = filedialog.asksaveasfilename(parent = self.root, title = "Back up settings", initialfile = name,
                                             defaultextension = ".json", filetypes = [ ( "Settings", "*.json" ) ])
-        if path:
-            self.submit('backup', self.session.save_backup, path)
+        if path and session is self.session:
+            self.submit('backup', session.save_backup, path)
 
 
     def _on_backup(self, ok, value):

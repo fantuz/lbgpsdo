@@ -153,6 +153,11 @@ class GPSDOIdentityError(GPSDODeviceError):
     """The open handle cannot be matched to one clock."""
 
 
+def _usable_serial(serial):
+    return (isinstance(serial, str) and bool(serial.strip("0")) and len(serial) <= 40 and
+            serial.isascii() and serial.isprintable() and not any(c in serial for c in " /\\"))
+
+
 def _verify_identity(clock, backend):
     """Check the selection and the open HID handle before each mutating command.
 
@@ -160,8 +165,7 @@ def _verify_identity(clock, backend):
     and last commands in a batch. Never reopen a path to retry a write.
     """
     serial = clock.serial
-    if (not isinstance(serial, str) or not serial.strip("0") or len(serial) > 40 or
-            not serial.isascii() or not serial.isprintable() or any(c in serial for c in " /\\")):
+    if not _usable_serial(serial):
         raise GPSDOIdentityError("Clock has no usable USB serial. Keep it read-only and check its identity.")
     try:
         matches = []
@@ -2033,6 +2037,7 @@ class GPSDODevice(GPSDO):
         Device details stored with a backup, including its target identity.
         """
 
+        _verify_identity(self, _hid())
         freq = self.freqplan()[0]
         return \
         {
@@ -2459,6 +2464,8 @@ def apply_preset(gpsdo, preset):
     preset (dividers as written by `backup`) is loaded as it is.
     """
 
+    if isinstance(gpsdo, GPSDODevice):
+        check_backup_target(preset.get('meta', {}), gpsdo.serial, "%04x:%04x" % ( gpsdo.vid, gpsdo.pid ))
     if 'f1' in preset:
         fin = preset.get('fin', None)
         gpsdo.compute(preset['f1'], preset.get('f2'), fin = fin)
@@ -2679,7 +2686,7 @@ class Monitor(object):
                 lab = ",".join('%s="%s"' % ( k, esc(v) ) for k, v in labels.items())
                 lines.append("%s{%s} %s" % ( name, lab, repr(float(value)) if isinstance(value, float) else int(value) ))
 
-        st = sorted(self.state.items())
+        st = sorted(self.state.items(), key = lambda item: item[0] or "")
         up = [ ( s, x ) for s, x in st if x.get('up') ]
         metric("lbgpsdo_up", "Device reachable (1) or not (0)", "gauge",
                [ ( { 'serial': s }, 1 if x.get('up') else 0 ) for s, x in st ])
@@ -3249,12 +3256,15 @@ def selftest(d, reports = 10):
             c['value'] = value
         checks.append(c)
 
-    add("device", "warn" if d.serial in ( "", "0000000000" ) else "ok",
-        "%s (%04x:%04x), serial %s, firmware %s%s" % \
+    try:
+        _verify_identity(d, _hid())
+        problem = None
+    except GPSDOIdentityError as e:
+        problem = str(e) if _usable_serial(d.serial) else "The clock reports no serial number or an unusable one."
+    add("device", "warn" if problem else "ok",
+        "%s (%04x:%04x), serial %s, firmware %s%s" %
         ( d.model, d.vid, d.pid, d.serial or "(none)", d.firmware,
-          ". The clock reports no serial number; this was seen after starting it without antenna, "
-          "so try unplugging and replugging it with the antenna connected"
-          if d.serial == "0000000000" else "" ),
+          ". " + problem if problem else "" ),
         { 'usb_id': "%04x:%04x" % ( d.vid, d.pid ), 'serial': d.serial, 'firmware': d.firmware })
 
     # Status reports: they must keep coming, and the loss count must not move.
@@ -3321,6 +3331,8 @@ def selftest(d, reports = 10):
         same = all(back.get(k) == getattr(d, k) for k in CONFIG_KEYS)
         add("backup", "ok" if same else "fail",
             "saved to a temporary file and read back unchanged" if same else "a saved backup reads back different settings")
+    except GPSDOIdentityError as e:
+        add("backup", "warn", "skipped because the identity could not be verified: %s" % e)
     except (OSError, ValueError, GPSDOConfigurationException) as e:
         add("backup", "fail", "saving or reading a backup failed: %s" % e)
     finally:
@@ -3573,7 +3585,7 @@ def command_modify(args):
     return 0
 
 
-def _store_config(d, path, ignore_freq_limits):
+def _store_config(d, path, ignore_freq_limits, binding = None):
     """
     Write the configuration of `d` (with device details if it is a device)
     to `path`, or to stdout if `path` is "-".
@@ -3582,6 +3594,8 @@ def _store_config(d, path, ignore_freq_limits):
     data = d.asdict(ignore_freq_limits = ignore_freq_limits)
     if isinstance(d, GPSDODevice):
         data['meta'] = d.backup_meta()
+    elif binding:
+        data['meta'] = binding
     if path == "-":
         _emit_json(data)
     else:
@@ -3601,7 +3615,18 @@ def check_backup_target(meta, serial, usb_id, migrate = False):
         })
 
 
-def _load_config(fileobj, d = None, migrate = False):
+def _retain_binding(binding, meta):
+    """Offline plan exports retain the source identity, without stale plan fields."""
+    if not isinstance(meta, dict):
+        raise GPSDOConfigurationException({ 'file': "Invalid backup metadata." })
+    for key in ('serial', 'usb_id'):
+        if key in meta:
+            if key in binding and binding[key] != meta[key]:
+                raise GPSDOConfigurationException({ 'file': "Conflicting backup identities." })
+            binding[key] = meta[key]
+
+
+def _load_config(fileobj, d = None, migrate = False, binding = None):
     """Read a configuration file and check its identity when writing to a clock."""
 
     try:
@@ -3611,6 +3636,8 @@ def _load_config(fileobj, d = None, migrate = False):
     config = config_from_json(data)
     if isinstance(d, GPSDODevice):
         check_backup_target(data.get('meta', {}), d.serial, "%04x:%04x" % ( d.vid, d.pid ), migrate)
+    elif binding is not None:
+        _retain_binding(binding, data.get('meta', {}))
     return config
 
 
@@ -3646,7 +3673,7 @@ def command_identify(args):
     return 0
 
 
-def _analyze_like(args, apply):
+def _analyze_like(args, apply, preset_meta = None):
     """
     Shared flow of `analyze` and `compute`: load the configuration from a
     device or file, change it with `apply(d)`, show it and store it.
@@ -3655,11 +3682,15 @@ def _analyze_like(args, apply):
     use_device = args.input_device or args.output_device
     d = GPSDODevice.open(serial = args.serial, device = args.device) if use_device else GPSDO()
 
+    binding = {}
     try:
+        if not use_device and preset_meta is not None:
+            _retain_binding(binding, preset_meta)
         if args.input_device:
             d.read()
         elif args.input_file:
-            d.update(**_load_config(args.input_file, d if not getattr(args, "pretend", False) else None))
+            target = None if getattr(args, "pretend", False) else d
+            d.update(**_load_config(args.input_file, target, binding = binding))
 
         extra = apply(d) or {}
 
@@ -3670,7 +3701,7 @@ def _analyze_like(args, apply):
         if args.output_device:
             result = _write_device(d, args)
         elif args.output_file and not getattr(args, 'pretend', False):
-            _store_config(d, args.output_file, args.ignore_freq_limits)
+            _store_config(d, args.output_file, args.ignore_freq_limits, binding)
             result['file'] = args.output_file
 
         if args.json:
@@ -3751,10 +3782,8 @@ def command_preset(args):
 
     # apply
     def apply(d):
-        if args.output_device and not args.pretend:
-            check_backup_target(preset.get('meta', {}), d.serial, "%04x:%04x" % ( d.vid, d.pid ))
         apply_preset(d, preset)
-    return _analyze_like(args, apply)
+    return _analyze_like(args, apply, preset.get('meta', {}))
 
 
 def command_gps(args):
