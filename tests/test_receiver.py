@@ -272,7 +272,7 @@ def test_selftest_fails_when_settings_reads_differ(sim, capsys, monkeypatch):
         data = bytearray(original(report_id, size))
         reads.append(1)
         if len(reads) == 2:
-            data[19] ^= 1           # skew differs in one read
+            data[len(data) - 60 + 19] ^= 1      # skew differs in one read (Windows adds an ID byte)
         return bytes(data)
 
     monkeypatch.setattr(clock, "get_feature_report", flaky)

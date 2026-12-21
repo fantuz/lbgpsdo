@@ -211,14 +211,25 @@ def _to_fraction(value, name = 'value'):
         raise GPSDOConfigurationException({ name: "Invalid frequency %r." % ( value, ) })
 
 
+def _access_denied(path):
+    """
+    Whether the permissions of a device node forbid opening it.
+
+    Only for systems with device nodes: os.access() says no for every HID
+    path of Windows, also for a clock that can be opened.
+    """
+
+    import os
+    return sys.platform != "win32" and os.path.exists(path) and not os.access(path, os.R_OK | os.W_OK)
+
+
 def _open_error_text(path, error):
     """
     Explain why a device node could not be opened.
     """
 
-    import os
     text = "Cannot open %s: %s." % ( path, error )
-    if os.path.exists(path) and not os.access(path, os.R_OK | os.W_OK):
+    if _access_denied(path):
         text += (" You have no read/write permission on it. Install "
                  "99-lbgpsdo.rules into /etc/udev/rules.d, reload udev and "
                  "replug the device, or join the group that owns the device "
@@ -1642,7 +1653,14 @@ class GPSDODevice(GPSDO):
 
 
     def _get(self, report_id, size):
-        return self._transfer("Reading the configuration", "get_feature_report", report_id, size)
+        what = "Reading the configuration"
+        if sys.platform == "win32":
+            # Windows refuses a buffer without room for the report ID byte,
+            # and the answer starts with that byte. The clock's reports are
+            # not numbered, so the ID is 0. (With another ID hidapi leaves
+            # out the last byte of the answer.)
+            return self._transfer(what, "get_feature_report", 0, size + 1)[1:]
+        return self._transfer(what, "get_feature_report", report_id, size)
 
 
     def _read(self, size, timeout_ms):
@@ -2757,7 +2775,7 @@ def doctor(receiver = False):
     for dinfo in devices:
         path = dinfo['path'].decode()
         name = "device %s (%s)" % ( dinfo['serial_number'], path )
-        if os.path.exists(path) and not os.access(path, os.R_OK | os.W_OK):
+        if _access_denied(path):
             try:
                 import grp
                 st = os.stat(path)
