@@ -43,6 +43,7 @@ separated list of clocks:
 """
 
 import struct
+import sys
 import threading
 import time
 
@@ -66,6 +67,20 @@ def _default_config():
     config = dict(DEFAULT_CONFIG)
     config.update(lbgpsdo.GPSDO.solve(10000000, 25000000))
     return config
+
+
+def feature_report(state, report_id, size):
+    """
+    Answer to a request for the 60 byte settings report, as the system's HID
+    driver gives it. Windows refuses a buffer without room for the report ID
+    byte and puts that byte first; Linux returns the settings alone.
+    """
+
+    if sys.platform == "win32":
+        if size < len(state) + 1:
+            raise OSError("read error")
+        return bytes([ report_id ]) + bytes(state)
+    return bytes(state[:size])
 
 
 class SimulatedClock(object):
@@ -135,7 +150,7 @@ class SimulatedClock(object):
     def get_feature_report(self, report_id, size):
         self._check_connected()
         with self.lock:
-            return bytes(self.state[:size])
+            return feature_report(self.state, report_id, size)
 
 
     def send_feature_report(self, data):

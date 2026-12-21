@@ -35,7 +35,9 @@ The builds are not signed:
 
 * **Windows**: unpack the zip and start `lbgpsdo-gui.exe`. If SmartScreen says
   the program is unknown, choose *More info*, then *Run anyway*. The clock is a
-  standard USB HID device, no driver is needed.
+  standard USB HID device, no driver is needed. The window of version 0.4.0
+  cannot read the settings of a real clock on Windows; this is fixed in the
+  source after 0.4.0.
 * **macOS**: unpack the zip and move `lbgpsdo.app` to Applications. The app is
   not notarized: the first time, Control-click it, choose *Open* and confirm.
 * **Linux**: unpack the archive and run `./lbgpsdo-gui`. To use the clock

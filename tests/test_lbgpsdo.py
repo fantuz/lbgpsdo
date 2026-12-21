@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import lbgpsdo                                         # noqa: E402
+import lbgpsdo_sim                                     # noqa: E402
 from lbgpsdo import GPSDO, GPSDOConfigurationException, UBXParser   # noqa: E402
 
 
@@ -56,7 +57,7 @@ class FakeHidDevice(object):
         self.state[20]    = dev.bw
 
     def get_feature_report(self, report_id, size):
-        return bytes(self.state[:size])
+        return lbgpsdo_sim.feature_report(self.state, report_id, size)
 
     def send_feature_report(self, data):
         data = bytes(data)
@@ -692,6 +693,74 @@ def test_doctor_marks_disabled_output(fake, capsys, monkeypatch):
     rc, out, _ = run(capsys, "doctor", "--json")
     detail = json.loads(out)[-1]['detail']
     assert "output 1 25000000 Hz," in detail and "output 2 10000000 Hz (off)" in detail
+
+
+#
+# Windows
+#
+
+class FakeWindowsDevice(FakeHidDevice):
+    """
+    The same clock behind the Windows HID driver, as measured on an LBE-1418:
+    a buffer shorter than the 61 byte report (ID byte and 60 data bytes) is
+    refused, and the answer starts with the ID byte.
+    """
+
+    def get_feature_report(self, report_id, size):
+        if size < 61:
+            raise OSError("read error")
+        return bytes([ report_id ]) + bytes(self.state)
+
+
+@pytest.fixture
+def windows(fake, monkeypatch):
+    def install(dev):
+        monkeypatch.setattr(sys, "platform", "win32")
+        # os.access() cannot judge a Windows HID path and says no.
+        monkeypatch.setattr(os.path, "exists", lambda p: True)
+        monkeypatch.setattr(os, "access", lambda p, m: False)
+        fake(( 0x2210, dev ))
+        return dev
+    return install
+
+
+def test_windows_reads_the_settings(windows):
+    windows(FakeWindowsDevice())
+    with lbgpsdo.GPSDODevice.open() as d:
+        assert d.read_config() == README_CONFIG
+
+
+def test_windows_doctor_opens_the_clock(windows):
+    windows(FakeWindowsDevice(status = 0x00))
+    dev = [ c for c in lbgpsdo.doctor() if c['check'].startswith("device") ][0]
+    assert dev['status'] == "ok" and "25000000 Hz" in dev['detail']
+
+
+def test_windows_open_error_gives_no_udev_advice(windows, monkeypatch):
+    windows(FakeWindowsDevice())
+
+    def refuse(path):
+        raise OSError("open failed")
+    monkeypatch.setattr(lbgpsdo.hid, "Device", refuse)
+    with pytest.raises(lbgpsdo.GPSDODeviceError) as e:
+        lbgpsdo.GPSDODevice.open()
+    assert "open failed" in str(e.value) and "udev" not in str(e.value)
+
+
+@pytest.mark.parametrize("platform", [ "linux", "win32" ])
+def test_simulated_clock_answers_like_the_platform(monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
+    sim = lbgpsdo_sim.SimulatedHid()
+    monkeypatch.setattr(lbgpsdo, "hid", sim)
+    raw = sim.Device(b"sim:0")
+    if platform == "win32":
+        with pytest.raises(OSError):
+            raw.get_feature_report(0, 60)
+        assert len(raw.get_feature_report(0, 61)) == 61
+    else:
+        assert len(raw.get_feature_report(9, 60)) == 60
+    with lbgpsdo.GPSDODevice.open() as d:
+        assert d.read_config()['fin'] == lbgpsdo_sim._default_config()['fin']
 
 
 #

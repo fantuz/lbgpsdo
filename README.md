@@ -111,8 +111,8 @@ where `${USERNAME}` is your local username. Then you will need to re-login for
 the changes to be applied.
 
 The `doctor` command checks the whole chain and says what is missing: the
-hidapi library, the udev rule, the permissions of each device node, and
-whether each device answers and is locked. It exits with code 1 if a check
+hidapi library, the udev rule and the permissions of each device node (Linux),
+and whether each device answers and is locked. It exits with code 1 if a check
 failed. With `--receiver` it also asks each clock's GPS receiver for its own
 fix (see [Showing status](#showing-status)).
 
@@ -979,6 +979,19 @@ u-blox 7 (Debian 13, Debian's `python3-hid`), `list`, `status`, `detail`,
 `status --receiver --check`, `doctor --receiver`, `monitor --receiver`,
 `gps --survey` and `lbe142x.py list` with `python3-hid`; the clock's settings
 were the same before and after.
+
+Windows 11 (x64), on a real LBE-1418 with firmware 1.05: the 0.4.0 download
+runs `list` and `status`, but every command that reads the clock's settings
+fails, and `doctor` reports missing permissions although there are none. Both
+are fixed in the source after 0.4.0. With the fix, `detail`, `backup`,
+`monitor` and `doctor` have been run there from source, through a read-only
+stand-in for hidapi that makes the same Windows calls. Writing to a clock from
+Windows has not been tried.
+
+Firmware 1.05 of the LBE-1418 sends status reports of 2 bytes, without room
+for receiver data, where 1.17 has 64. So `--receiver`, `gps --poll` and
+`gps --survey` cannot get an answer from it, and none of them has been tried
+there.
 
 Desktop app: built and smoke tested by CI on Windows, macOS and Linux (x64 and
 Arm64) against the simulated clock. It uses the code paths of `status`,
