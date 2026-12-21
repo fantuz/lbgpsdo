@@ -28,7 +28,7 @@ import sys
 import time
 
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
@@ -156,6 +156,14 @@ class GPSDONotFound(GPSDODeviceError, ValueError):
 class GPSDOTimeout(GPSDODeviceError):
     """
     Exception raised when the device didn't send a report in time.
+    """
+
+
+
+class GPSDONoReceiverData(GPSDODeviceError):
+    """
+    Exception raised when the GPS receiver is to be asked on a clock that
+    cannot pass receiver data on (see `GPSDODevice.receiver_data()`).
     """
 
 
@@ -1365,7 +1373,9 @@ def receiver_report(result):
     out on purpose, so the report can be logged, monitored and shared.
 
     `fix_ok` is None if the receiver gave no fix information at all, so a
-    caller can tell "no fix" from "no answer".
+    caller can tell "no fix" from "no answer". `receiver_data` is False,
+    and the receiver was not asked, if the clock cannot pass receiver data
+    on (`GPSDODevice.receiver_data()`).
 
     Clock accuracy: `time_acc_ns` is the receiver's estimate of its time
     error, `freq_acc_ppb` that of its frequency error in parts per billion
@@ -1381,6 +1391,8 @@ def receiver_report(result):
     summary = result.get('summary') or {}
     messages = result.get('messages') or {}
     report = { 'answered': bool(stats.get('ubx_reports')), 'fix': None, 'fix_ok': None }
+    if result.get('receiver_data') is False:
+        report['receiver_data'] = False
 
     pvt = messages.get("NAV-PVT")
     if pvt:
@@ -1418,6 +1430,8 @@ def receiver_text(report):
     +-0.31 ppb".
     """
 
+    if report and report.get('receiver_data') is False:
+        return "not asked: " + NO_RECEIVER_DATA_TEXT
     if not report or not report.get('answered'):
         return "no answer (this clock may not pass receiver queries through)"
     parts = []
@@ -1472,6 +1486,9 @@ def lock_state(status, receiver = None):
         'flag_disagrees': fix is not None and bool(fix) != bool(status['sat_lock']),
     }
 
+
+NO_RECEIVER_DATA_TEXT = ("this clock cannot pass receiver data on, its status reports have no room for it "
+                         "(firmware 1.05 of the LBE-1418); lock is judged by the PLL and the clock's own GPS flag")
 
 FLAG_DISAGREES_TEXT = ("the clock's GPS flag disagrees with its receiver; going by the receiver "
                        "(the flag is wrong on some clocks, see README)")
@@ -1618,6 +1635,8 @@ class GPSDODevice(GPSDO):
         self.loss_count    =  None
         self.sat_lock      =  None
         self.pll_lock      =  None
+        # Length of the last status report, see `receiver_data()`.
+        self.report_length =  None
 
         try:
             self.device = _hid().Device(path = dinfo['path'])
@@ -1723,6 +1742,7 @@ class GPSDODevice(GPSDO):
         buf = self._read(64, timeout_ms)
         if not buf or len(buf) < 2:
             raise GPSDOTimeout("No status report from %s within %d ms" % ( self.path, timeout_ms ))
+        self.report_length = len(buf)
 
         result = {}
         result['loss_count'] = self.loss_count = buf[0]
@@ -1730,6 +1750,45 @@ class GPSDODevice(GPSDO):
         result['pll_lock']   = self.pll_lock   = not bool(buf[1] & 0x02)
 
         return result
+
+
+    # A status report starts with the loss count and the status bits; data
+    # from the GPS receiver (flag 0x80) follows them. Firmware 1.17 of the
+    # LBE-1418 sends reports of 64 bytes, firmware 1.05 reports of 2 bytes,
+    # which leave no room for it.
+    RECEIVER_DATA_MIN_REPORT = 3
+
+    def receiver_data(self):
+        """
+        Whether the clock can pass data from its GPS receiver on, judged by
+        the length of its status reports. Reads one status report if none
+        has been read yet.
+
+        Receiver answers travel in the status reports, after the loss count
+        and the status bits. A clock whose reports have no room for them is
+        never sent a receiver query (UBX passthrough, command 0x08): seen
+        with firmware 1.05 of the LBE-1418, which sends reports of 2 bytes
+        and was never tried with that command.
+
+        :raises: :class:`GPSDOTimeout`: No status report received in time.
+        :rtype: bool
+        """
+
+        if self.report_length is None:
+            self.read_status()
+        return self.report_length >= self.RECEIVER_DATA_MIN_REPORT
+
+
+    def require_receiver_data(self):
+        """
+        Raise :class:`GPSDONoReceiverData` if `receiver_data()` is False.
+        """
+
+        if not self.receiver_data():
+            raise GPSDONoReceiverData(
+                "The GPS receiver of %s (firmware %s) cannot be asked: its status reports have %d bytes, "
+                "without room for receiver data. Lock is judged by the PLL and the clock's own GPS flag." % \
+                ( self.serial or self.path, self.firmware, self.report_length ))
 
 
     def read_config(self, update = True):
@@ -1990,7 +2049,12 @@ class GPSDODevice(GPSDO):
         EXPERIMENTAL: the command sequence was observed on the LBE-Mini
         (USB id 1dd2:2211). Whether the dual output GPS Reference Clock
         (1dd2:2210) understands it is unknown.
+
+        :raises: :class:`GPSDONoReceiverData`: The clock cannot pass
+                 receiver data on.
         """
+
+        self.require_receiver_data()
 
         def command(op, payload):
             buf = 60 * [ 0 ]
@@ -2057,11 +2121,18 @@ class GPSDODevice(GPSDO):
         The receiver can have a fix while the status report of the clock says
         "unlocked": seen on an LBE-1418 with a u-blox 7 and firmware 0x0117.
 
+        Nothing is sent to a clock that cannot pass receiver data on
+        (`receiver_data()`): the result then has `receiver_data` False and
+        no messages.
+
         :param messages: (class, id) pairs to ask for, default
                          `GPS_STATE_MESSAGES`.
         :returns: Same as `read_gps()`.
         :rtype: dict
         """
+
+        if not self.receiver_data():
+            return dict(self.read_gps(duration = 0), receiver_data = False)
 
         messages = list(self.GPS_STATE_MESSAGES if messages is None else messages)
         wait = max(duration / max(len(messages), 1), self.POLL_MIN_WAIT_S)
@@ -2083,7 +2154,8 @@ class GPSDODevice(GPSDO):
                 ask(self._UBX_FALLBACK[message])
         if result is None:
             result = self.read_gps(duration = 0)
-        return dict(result, messages = latest, summary = UBXParser.summary(latest), stats = stats)
+        return dict(result, messages = latest, summary = UBXParser.summary(latest), stats = stats,
+                    receiver_data = True)
 
 
     def read_receiver(self, duration = 3.0, version = False):
@@ -2102,6 +2174,7 @@ class GPSDODevice(GPSDO):
 
     def _poll_ubx(self, msg_class, msg_id):
         # A UBX message without payload asks the receiver for that message.
+        self.require_receiver_data()
         buf = 60 * [ 0 ]
         buf[0] = 0 # Report ID must be zero
         buf[1] = self._COMMAND_UBX_WRAP
@@ -2135,6 +2208,7 @@ class GPSDODevice(GPSDO):
             buf = self._read(64, 200)
             if not buf or len(buf) < 2:
                 continue
+            self.report_length = len(buf)
             reports += 1
             self.loss_count = buf[0]
             self.sat_lock = not bool(buf[1] & 0x01)
@@ -2474,6 +2548,8 @@ class Monitor(object):
                              cno_used_mean = sats.get('cno_used_mean'),
                              antenna = ( rec.get('antenna') or {} ).get('antenna'),
                              time_acc_ns = rec.get('time_acc_ns'), freq_acc_ppb = rec.get('freq_acc_ppb'))
+                    if rec.get('receiver_data') is False:
+                        s['receiver_data'] = False
             except GPSDODeviceError as e:
                 s.update(up = False, error = str(e))
                 self.open.pop(path, None)
@@ -2643,7 +2719,10 @@ def command_monitor(args):
                         if s.get('up'):
                             rx = ""
                             if 'receiver_answered' in s:
-                                if not s['receiver_answered']:
+                                if s.get('receiver_data') is False:
+                                    # Lock by the PLL and the clock's own flag.
+                                    rx = "  RX cannot be asked  %s" % ( "LOCKED" if s['locked'] else "NOT LOCKED" )
+                                elif not s['receiver_answered']:
                                     rx = "  RX no answer"
                                 else:
                                     rx = "  RX %s" % ( "no fix" if s['fix'] in ( None, "no fix" ) else s['fix'] )
@@ -2955,10 +3034,13 @@ def survey(d, duration, interval = 10.0, callback = None, poll_duration = 3.0):
 
     :param d: An open :class:`GPSDODevice`.
     :param callback: Called with each sample as it is taken.
+    :raises: :class:`GPSDONoReceiverData`: The clock cannot pass receiver
+             data on.
     :returns: { 'samples': [...], 'summary': {...} }
     :rtype: dict
     """
 
+    d.require_receiver_data()
     samples = []
     sky = _Sky()
     start = time.monotonic()
@@ -3192,7 +3274,10 @@ def selftest(d, reports = 10):
 
     # Receiver: version, antenna, fix, satellites, clock accuracy.
     rec = d.read_receiver(version = True)
-    if not rec['answered']:
+    if rec.get('receiver_data') is False:
+        add("receiver", "warn", "not asked: " + NO_RECEIVER_DATA_TEXT,
+            { 'report_length': d.report_length })
+    elif not rec['answered']:
         add("receiver", "warn", "no answer to receiver queries; this clock may not pass them through")
     else:
         ver = rec.get('receiver')
@@ -3603,6 +3688,8 @@ def command_gps(args):
     if args.survey is not None:
         return command_gps_survey(args)
     with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+        if args.enable_stream or args.version or args.poll:
+            d.require_receiver_data()
         if args.enable_stream:
             if d.pid != 0x2211 and not args.force:
                 raise GPSDODeviceError(
@@ -3633,7 +3720,10 @@ def command_gps(args):
             sys.stdout.write("Reports: %d, with UBX data: %d, messages: %d, checksum errors: %d\n" % \
                 ( st['reports'], st['ubx_reports'], st['messages'], st['checksum_errors'] ))
             if st['reports'] and not st['ubx_reports']:
-                sys.stdout.write("The device sent no GPS data. See README (gps command) about --enable-stream.\n")
+                if d.report_length is not None and d.report_length < d.RECEIVER_DATA_MIN_REPORT:
+                    sys.stdout.write("The device sent no GPS data: %s.\n" % NO_RECEIVER_DATA_TEXT)
+                else:
+                    sys.stdout.write("The device sent no GPS data. See README (gps command) about --enable-stream.\n")
     return 0
 
 
@@ -3657,6 +3747,7 @@ def command_gps_survey(args):
 
     try:
         with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+            d.require_receiver_data()
             if not args.json:
                 sys.stdout.write("Surveying %s for %g s, a sample every %g s (Ctrl-C ends early). "
                                  "Read-only, the position is not recorded.\n" % ( d.serial, args.survey, args.interval ))

@@ -421,3 +421,40 @@ def test_lbe142x_works_with_cython_hidapi(monkeypatch, capsys, hidraw):
     assert rc == 0 and dev.dev.f1 == 12000000
     assert isinstance(lbe142x.hid, lbgpsdo._CythonHidapi)
     assert lbe142x.hid.module.__name__ == ( "hidraw" if hidraw else "hid" )
+
+
+#
+# Firmware 1.05: no room for receiver data (issue 16)
+#
+
+def test_fw105_simulated_clock(sim):
+    h = sim("fw105")
+    clock = h.clocks[0]
+    assert clock.dinfo()['release_number'] == 0x0105
+    assert len(clock.read(64, 10)) == 2
+    assert len(lbgpsdo_sim.SimulatedClock(0, "normal").read(64, 10)) == 64
+
+
+def test_status_receiver_on_fw105_goes_by_the_flag(sim, capsys):
+    h = sim("fw105")
+    rc, out, _ = run(capsys, "status", "--receiver", "--check")
+    assert rc == 0 and "receiver: not asked: this clock cannot pass receiver data on" in out and "LOCKED" in out
+    rc, out, _ = run(capsys, "status", "--receiver", "--json")
+    st = json.loads(out)[0]
+    assert st['receiver']['receiver_data'] is False and st['status']['gps_from'] == "clock flag"
+    assert h.clocks[0].commands == []
+
+
+def test_doctor_selftest_monitor_send_no_receiver_query_on_fw105(sim, capsys, tmp_path):
+    h = sim("fw105")
+    checks = lbgpsdo.doctor(receiver = True)
+    rec = [ c for c in checks if c['check'].startswith("receiver") ][0]
+    assert rec['status'] == "warn" and rec['detail'].startswith("not asked")
+    with lbgpsdo.GPSDODevice.open() as d:
+        checks = lbgpsdo.selftest(d, reports = 3)
+    rec = [ c for c in checks if c['check'] == "receiver" ][0]
+    assert rec['status'] == "warn" and rec['value'] == { 'report_length': 2 }
+    assert [ c for c in checks if c['check'] == "lock" ][0]['status'] == "ok"
+    rc, out, _ = run(capsys, "monitor", "--receiver", "-n", "1", "-i", "0.05")
+    assert rc == 0 and "RX cannot be asked  LOCKED" in out
+    assert h.clocks[0].commands == []
