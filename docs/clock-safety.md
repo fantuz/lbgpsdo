@@ -40,3 +40,59 @@ A simulator cannot validate USB driver behaviour, physical signal level
 or recovery of a real clock. See [desktop testing](https://github.com/fantuz/lbgpsdo/issues/10)
 and [Windows hardware testing](https://github.com/fantuz/lbgpsdo/issues/17)
 for outstanding physical checks.
+
+## Field test record
+
+Use one record per combination of operating system, clock and build.
+Use **pass**, **fail**, **inconclusive** or **not run** for each item.
+Keep a separate record for simulations. Record the UTC time, OS and
+architecture, build version or commit, USB product ID, firmware and HID
+backend. Keep serial numbers, raw USB data and backups private.
+
+- [ ] **Classic USB access** — The regular user can see the intended clock with
+  `lbgpsdo list`. Check Linux udev permissions, Windows HID access and macOS
+  access separately.
+- [ ] **Classic status** — `lbgpsdo status -s SERIAL --check` and
+  `lbgpsdo detail -s SERIAL --json` agree with independent readings for the
+  same clock. Record the GPS flag, PLL and losses separately.
+- [ ] **Desktop** — When receiver queries are permitted, observe two status
+  refreshes and **Clock → Check the setup**. Check fix and satellite counts
+  separately from the GPS flag. No position appears in the window or log.
+- [ ] **Older firmware** — With two-byte reports, both receiver controls stay
+  disabled for over a minute. The clock flags still refresh.
+- [ ] **Local backup** — **File → Back up settings to a file** saves the
+  expected model and serial. Close the app, then inspect the plan with
+  `lbgpsdo restore --pretend -s SERIAL -i FILE`. Compare identity separately.
+  Previewing a plan does not establish target compatibility.
+- [ ] **Numbered Windows reports** — On each available LBE-1420, 1421 or 1423,
+  run `lbe142x list`, then `lbe142x status -s SERIAL --check` and
+  `lbe142x detail -s SERIAL --json`. Record report errors and compare supported
+  fields with a separate reader.
+- [ ] **Baseline after the run** — The original settings and output enables are
+  unchanged. Record any change in lock or loss count.
+
+Replace `SERIAL` and `FILE` locally. Use one reader at a time. The desktop
+can send receiver queries automatically. For passive checks use only
+`list`, `status` and `detail` without receiver options. If a report appears
+shifted, record the driver and error. Do not guess at a new offset.
+
+### Deferred bench checks
+
+Keep physical writes and disconnect tests on hold. Require a separate
+decision for each test, an isolated clock, independent measurement,
+a known load and an agreed recovery plan. Each item below needs its own
+before and after evidence.
+
+- [ ] **USB disconnect on a spare clock** — The window reports disconnection,
+  rediscovers the correct clock and discards any pending review.
+- [ ] **Desktop drive level** — An automatic backup exists. The drive change
+  leaves the divider plan unchanged. Verify both outputs because drive is
+  shared.
+- [ ] **Desktop output 2** — Record enable and frequency checks separately.
+  Verify output 1 independently before and after restoring the baseline.
+- [ ] **Windows write paths** — Qualify modify, restore, preset and desktop
+  changes independently. Each needs verified identity, read-back, measured
+  output and exact restoration.
+
+Stop on identity change, incomplete transfer, unexpected output or a
+read-back disagreement. Treat the clock state as unknown until verified.
