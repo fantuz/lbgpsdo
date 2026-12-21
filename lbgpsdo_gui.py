@@ -64,6 +64,13 @@ HOMEPAGE = "https://github.com/fantuz/lbgpsdo"
 # How often the window reads the clock's status.
 REFRESH_MS = 2000
 
+# Wait before looking for a lost clock again. It doubles with every attempt
+# in a row that finds the clock but cannot read it, up to RECONNECT_MAX_S,
+# so a clock that stays connected but does not answer is not reopened every
+# few seconds.
+RECONNECT_S = 3
+RECONNECT_MAX_S = 60
+
 # How often the receiver is asked for its fix while "every minute" is on,
 # and how long the window listens for its answers.
 RECEIVER_EVERY_S = 60
@@ -589,6 +596,29 @@ def device_label(dinfo):
                                   dinfo['path'].decode(errors = "replace") )
 
 
+def reconnect_delay(failures, first = RECONNECT_S):
+    """
+    Seconds to wait before the next attempt after `failures` failed attempts
+    in a row (1 for the first).
+    """
+
+    return min(first * 2 ** max(failures - 1, 0), RECONNECT_MAX_S)
+
+
+def lost_banner(error, failures, delay):
+    """
+    Banner (headline, details) after losing the clock. From the second
+    failure in a row the clock was found and opened again, so it is still
+    connected but cannot be read.
+    """
+
+    if failures <= 1:
+        return ( "Clock disconnected", error + "\nLooking for it again every few seconds." )
+    return ( "Cannot read the clock",
+             "%s\nThe clock is connected but could not be read %d times in a row. Trying again in %d s. "
+             "Unplugging and replugging it may help; Clock > Check the setup shows more." % ( error, failures, delay ) )
+
+
 def error_text(e):
     if isinstance(e, GPSDOConfigurationException):
         return e.errortext().strip()
@@ -655,6 +685,9 @@ class App(object):
         self.closing = False
         self.reconnect_at = None
         self.searching = False
+        # Failed attempts in a row to read the clock, see reconnect_delay().
+        self.failures = 0
+        self.reconnect_s = RECONNECT_S
         self._plan_source = None
         self._plan_base = None
         # Replaced by the smoke test.
@@ -959,6 +992,7 @@ class App(object):
         if 0 <= i < len(self.devices):
             path = self.devices[i]['path'].decode(errors = "replace")
             if not self.session or self.session.identity['path'] != path:
+                self.failures = 0
                 self.open_device(self.devices[i])
 
 
@@ -983,6 +1017,11 @@ class App(object):
 
     def _on_open(self, ok, value):
         if not ok:
+            if self.searching:
+                # Found again but not opened yet (still starting up, or busy):
+                # keep looking.
+                self._retry(value)
+                return
             self._set_banner('bad', "Cannot open the clock", error_text(value))
             self.log(error_text(value))
             return
@@ -1011,6 +1050,7 @@ class App(object):
 
     def _toggle_simulation(self):
         self.searching = False
+        self.failures = 0
         self.simulate = "normal" if self.simulate_var.get() else None
         self._set_title()
         self._close_session()
@@ -1044,12 +1084,22 @@ class App(object):
 
 
     def _lost(self, error):
+        # Jobs of a session that is already closed can fail after it; the
+        # loss counts once.
+        if self.session is None:
+            return
+        self._retry(error)
+
+
+    def _retry(self, error):
+        self.failures += 1
+        delay = reconnect_delay(self.failures, self.reconnect_s)
         self.log("Lost the clock: %s" % error_text(error))
         self._close_session()
         self._clear_status()
-        self._set_banner('bad', "Clock disconnected", error_text(error) + "\nLooking for it again every few seconds.")
+        self._set_banner('bad', *lost_banner(error_text(error), self.failures, delay))
         self.searching = True
-        self.reconnect_at = time.monotonic() + 3
+        self.reconnect_at = time.monotonic() + delay
 
 
     def _clear_status(self):
@@ -1068,6 +1118,7 @@ class App(object):
             return
         if not self.session:
             return
+        self.failures = 0
         self.snapshot = value
         st = value['status']
         rows = self.clock_rows
@@ -1448,11 +1499,11 @@ class App(object):
 class SmokeTest(object):
     """
     Runs through status, receiver, the self-test, a frequency and level
-    change, a change that must not touch the PLL, a restore and a USB unplug, against the
-    simulated "ublox7" clock. Used by CI on every packaged build.
+    change, a change that must not touch the PLL, a restore, a USB unplug and a clock
+    that cannot be read, against the simulated "ublox7" clock. Used by CI on every packaged build.
     """
 
-    TIMEOUT_S = 90
+    TIMEOUT_S = 120
 
     def __init__(self, app):
         self.app = app
@@ -1568,6 +1619,19 @@ class SmokeTest(object):
         self.check(app.banner.cget("text") == "Clock disconnected", "banner: %r" % app.banner.cget("text"))
         self.clock().connected = True
         yield "waiting for the window to find the clock again", lambda: app.session is not None and app.snapshot is not None and not app.searching
+
+        # The clock stays connected but its settings cannot be read: the
+        # window says so and waits longer each time instead of reopening it
+        # every few seconds. Shorter waits keep the test quick.
+        app.reconnect_s = 1
+        self.clock().settings_read_fails = True
+        yield "waiting for the window to give up reading the clock", lambda: app.failures >= 2 and app.session is None
+        self.check(app.banner.cget("text") == "Cannot read the clock", "banner: %r" % app.banner.cget("text"))
+        self.check(app.reconnect_at - time.monotonic() > 1, "no longer wait after the second failure")
+        self.clock().settings_read_fails = False
+        yield "waiting for the window to read the clock again", lambda: app.session is not None and app.snapshot is not None \
+            and not app.searching and app.failures == 0
+        app.reconnect_s = RECONNECT_S
 
 
     def _state(self):

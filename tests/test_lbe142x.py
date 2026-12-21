@@ -216,3 +216,20 @@ def test_list_json(fake, capsys):
     fake(Fake142x(0x2444), Fake142x(0x2443))
     rc, out, _ = run(capsys, "list", "--json")
     assert [ d['model'] for d in json.loads(out) ] == [ "LBE-1421", "LBE-1420" ]
+
+
+@pytest.mark.parametrize("platform, udev", [ ( "linux", True ), ( "win32", False ) ])
+def test_open_error_gives_udev_advice_only_with_device_nodes(fake, monkeypatch, platform, udev):
+    # os.access() says no for every HID path of Windows, also for a clock
+    # that opens fine (lbgpsdo issue 15).
+    fake(Fake142x(0x2444))
+
+    def refuse(path):
+        raise OSError("open failed")
+    monkeypatch.setattr(lbe142x.hid, "Device", refuse)
+    monkeypatch.setattr(lbe142x.sys, "platform", platform)
+    monkeypatch.setattr(lbe142x.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(lbe142x.os, "access", lambda p, m: False)
+    with pytest.raises(lbe142x.GPSDODeviceError) as e:
+        lbe142x.GPSDODevice.open()
+    assert "open failed" in str(e.value) and ( "udev" in str(e.value) ) == udev

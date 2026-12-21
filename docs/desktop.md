@@ -150,7 +150,10 @@ Other commands
   the receiver's accuracy. Every check goes to the log, and a dialog sums up
   failures and warnings. It writes nothing to the clock.
 * If the clock disappears (USB unplugged), the window says so and looks for it
-  again every few seconds.
+  again every few seconds. If the clock is still there but cannot be read, the
+  banner says *Cannot read the clock*, and the window waits longer before each
+  new try (3, 6, 12 seconds and so on, up to a minute) instead of reopening it
+  every few seconds.
 
 Trying it without hardware
 --------------------------
