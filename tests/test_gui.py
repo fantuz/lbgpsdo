@@ -240,6 +240,33 @@ def test_verdict_explains_a_wrong_gps_flag():
 
 
 #
+# Reconnecting
+#
+
+def test_reconnect_waits_longer_after_each_failed_read():
+    assert [ gui.reconnect_delay(n) for n in ( 1, 2, 3, 4, 5, 6, 7 ) ] == [ 3, 6, 12, 24, 48, 60, 60 ]
+    assert gui.reconnect_delay(2, first = 1) == 2
+
+
+def test_lost_banner_tells_unplugged_from_unreadable():
+    assert gui.lost_banner("gone", 1, 3)[0] == "Clock disconnected"
+    head, text = gui.lost_banner("read error", 3, 12)
+    assert head == "Cannot read the clock"
+    assert "connected but could not be read 3 times in a row" in text and "12 s" in text
+
+
+def test_simulated_clock_with_unreadable_settings(sim):
+    h = sim()
+    h.clocks[0].settings_read_fails = True
+    s = session(h)
+    try:
+        with pytest.raises(lbgpsdo.GPSDODeviceError):
+            s.snapshot()
+    finally:
+        s.close()
+
+
+#
 # Sessions on the simulated clock
 #
 

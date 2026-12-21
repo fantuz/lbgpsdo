@@ -116,6 +116,9 @@ class SimulatedClock(object):
         self.opened = 0
         # Set to False to simulate pulling the USB cable.
         self.connected = True
+        # Set to True for a clock that stays connected but whose settings
+        # cannot be read (as the 0.4.0 Windows build saw on a real clock).
+        self.settings_read_fails = False
         g = lbgpsdo.GPSDO()
         g.update(**(config or _default_config()))
         self._load(g)
@@ -158,6 +161,8 @@ class SimulatedClock(object):
 
     def get_feature_report(self, report_id, size):
         self._check_connected()
+        if self.settings_read_fails:
+            raise OSError("read error")
         with self.lock:
             return feature_report(self.state, report_id, size)
 

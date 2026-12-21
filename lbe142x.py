@@ -253,7 +253,9 @@ class GPSDODevice(object):
             self.device = _hid().Device(path = dinfo['path'])
         except Exception as e:
             text = "Cannot open %s: %s." % ( self.path, e )
-            if os.path.exists(self.path) and not os.access(self.path, os.R_OK | os.W_OK):
+            # Only where there are device nodes: os.access() says no for
+            # every HID path of Windows.
+            if sys.platform != "win32" and os.path.exists(self.path) and not os.access(self.path, os.R_OK | os.W_OK):
                 text += (" You have no read/write permission on it. Install 99-lbgpsdo.rules "
                          "into /etc/udev/rules.d, reload udev and replug the device.")
             raise GPSDODeviceError(text)
