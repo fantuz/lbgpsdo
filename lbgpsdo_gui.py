@@ -170,9 +170,11 @@ def level_text(level):
 # Planning a change
 #
 
-def plan_config(current, new):
+def plan_config(current, new, *, controls_only = False):
     """
     Validate the configuration `new` and compare it with `current`.
+    A manual control edit can leave an existing oscillator warning in
+    place. File restores and newly calculated PLL plans stay strict.
 
     :returns: (new, changes, freq): the complete new configuration, a list
               of (key, old, new) for every setting that differs, and the
@@ -184,9 +186,11 @@ def plan_config(current, new):
     g = GPSDO()
     g.update(**new)
     freq, errdict, errflag = g.freqplan()
-    if errflag:
-        raise GPSDOConfigurationException({ k: v for k, v in errdict.items() if v is not None })
     changes = [ ( k, current.get(k), new[k] ) for k in CONFIG_KEYS if current.get(k) != new[k] ]
+    if errflag:
+        errors = { k: v for k, v in errdict.items() if v is not None }
+        if not controls_only or changes_pll(changes) or set(errors) != {'fosc'}:
+            raise GPSDOConfigurationException(errors)
     return new, changes, freq
 
 
@@ -217,7 +221,8 @@ def plan_change(current, fout, wanted, single_output = False):
     old1, old2 = fout
     if f1 != old1 or ( not single_output and f2 != old2 ):
         new.update(GPSDO.solve(f1, f2))
-    return plan_config(current, new)
+        return plan_config(current, new)
+    return plan_config(current, new, controls_only = True)
 
 
 def describe_changes(changes, old_freq, new_freq, single_output = False):
@@ -257,6 +262,17 @@ PLL_WARNING = ("This reprograms the PLL. The outputs drop out until it locks "
 
 def changes_pll(changes):
     return any(k in PLL_KEYS for k, _, _ in changes)
+
+
+def review_warning(changes, freq):
+    if changes_pll(changes):
+        return PLL_WARNING
+    if not GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX:
+        return ("The clock's existing settings give an internal oscillator frequency of "
+                "%.3f GHz, outside the checked range of %.2f to %.2f GHz. "
+                "This edit leaves the PLL and output frequencies unchanged." %
+                (freq['fosc'] / 1e9, GPSDO.LIMIT_FOSC_MIN / 1e9, GPSDO.LIMIT_FOSC_MAX / 1e9))
+    return ""
 
 
 #
@@ -530,9 +546,18 @@ class ClockSession(object):
         if now != expected:
             raise WriteCheckError("The clock's settings changed since you reviewed them. "
                                   "Nothing was written; review the change again.")
+        new, changes, _ = plan_config(now, new, controls_only = True)
         backup = write_backup(d, now, reason = reason)
         d.update(**new)
-        d.write()
+        if changes_pll(changes):
+            d.write()
+        else:
+            # A new read after the backup must never turn an output edit
+            # into an upload of the previously reviewed PLL settings.
+            if d.read_config(update = False) != now:
+                raise WriteCheckError("The clock's settings changed during backup. Nothing was written.")
+            d._write_controls(update_level = new['level'] != now['level'],
+                              update_output = new['out1'] != now['out1'] or new['out2'] != now['out2'])
         # Give the clock time to apply the settings before reading back.
         time.sleep(0.1)
         diff = d.verify()
@@ -1121,6 +1146,7 @@ class App(object):
         if not self.session:
             return
         self.failures = 0
+        previous_errors = self.snapshot['errors'] if self.snapshot else {}
         self.snapshot = value
         st = value['status']
         rows = self.clock_rows
@@ -1148,7 +1174,7 @@ class App(object):
         rows['serial'].configure(text = ident['serial'] or "none reported")
         rows['firmware'].configure(text = "%s (USB bcdDevice %s)" % ( ident['firmware'], ident['bcd'] ))
         rows['usb'].configure(text = "%s, %s" % ( ident['usb_id'], ident['path'] ))
-        if value['errors']:
+        if value['errors'] and value['errors'] != previous_errors:
             self.log("The clock's settings fail a check: %s" % "; ".join("%s: %s" % kv for kv in value['errors'].items()))
         self._update_banner()
         if not self.editor_filled or not self.editor_dirty:
@@ -1328,7 +1354,7 @@ class App(object):
             return
         single = self.session.identity['single']
         lines = describe_changes(changes, ( self.snapshot['freq'] or {} ), freq, single)
-        warning = PLL_WARNING if changes_pll(changes) else ""
+        warning = review_warning(changes, freq)
         if source:
             lines.insert(0, "From the %s:" % source)
         if not self.confirm(lines, warning):
