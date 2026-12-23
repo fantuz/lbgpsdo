@@ -205,13 +205,36 @@ there is no display.
 Publishing a release
 --------------------
 
-1. Set `__version__` in `lbgpsdo.py` (and `lbe142x.py`) and add
-   `docs/releases/vX.Y.Z.md`.
-2. Merge to `master` with a green *CI gate*.
-3. Run the *CI* workflow on `master` from the Actions tab with *publish*
-   ticked (or `gh workflow run ci.yml -f publish=true`).
+Use **Publish verified packages** to release the native archives that already
+passed CI. This workflow runs on one Linux runner and needs no new builds.
 
-The publish job takes the six archives of that run, checks them, writes
-`SHA256SUMS` and copies without the version in the name, creates the tag and a
-draft release on the tested commit, uploads everything, checks the upload and
-then publishes the release.
+1. Set `__version__` in both `lbgpsdo.py` and `lbe142x.py`. Add
+   `docs/releases/vX.Y.Z.md` and merge to `master` after CI passes.
+2. In **Actions → CI**, open the successful **push** run for that commit on
+   `master`. Copy the number after `/actions/runs/` in the URL. Use the run
+   ID even if some jobs passed on a later attempt.
+3. In **Actions → Publish verified packages → Run workflow**, select
+   `master`, enter the run ID and leave **Publish** unchecked for a read-only
+   preview. Repeat with **Publish** checked to publish. The CLI equivalents
+   for the v0.4.4 run are shown below.
+
+```sh
+gh workflow run publish.yml --ref master -f run_id=51255962763
+gh workflow run publish.yml --ref master -f run_id=51255962763 -f publish=true
+```
+
+The workflow requires a successful test matrix, six native builds and the
+CI gate from this repository. For an older commit, its version tag must
+already resolve to the tested commit on the history of `master`, and both
+CLI versions and the curated notes must still match. A new untagged version
+must come from the current tip of `master`.
+
+The publisher checks each Actions artifact's digest and archive name, then
+creates stable download aliases and `SHA256SUMS`. It can resume a matching
+private draft. It only uploads missing files and compares all uploaded names,
+sizes and SHA-256 digests before making the release public. A conflicting draft,
+expired package or unexpected file stops publication. A completed public
+release cannot be replaced by this workflow.
+
+To build everything again for the current version, the original **CI**
+workflow still accepts `gh workflow run ci.yml --ref master -f publish=true`.

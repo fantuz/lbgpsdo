@@ -1,0 +1,42 @@
+name: Publish verified packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Successful CI run ID from a push to master"
+        required: true
+        type: string
+      publish:
+        description: "Publish after verification (leave unchecked to preview)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Verify and promote a master build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency: publish-release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the source run, archives and release target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$PUBLISH" == true ]]; then args+=(--publish); fi
+          python3 packaging/promote.py "${args[@]}" --run-id="$RUN_ID" | tee -a "$GITHUB_STEP_SUMMARY"
