@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
 try:
+    import ci_reuse
     import promote
     import release
 finally:
@@ -262,3 +263,63 @@ def test_older_run_must_be_pinned_to_its_tag(monkeypatch):
     refs.append({"ref": "refs/tags/" + release.TAG})
     with pytest.raises(ValueError, match="different commit"):
         promote.check_target(REPO, SHA)
+
+
+@pytest.mark.parametrize(
+    "change, allowed",
+    [
+        ("docs/desktop.md", True),
+        ("packaging/promote.py", True),
+        ("packaging/build.py", False),
+        ("packaging/requirements-build.txt", False),
+        ("packaging/release.py", False),
+        ("lbgpsdo_gui.py", False),
+        ("docs/desktop.md\0lbgpsdo.py", False),
+        ("tests/test_promote.py\0tests/other.py", False),
+        ("docs/releases/v9.9.9.md", False),
+    ],
+)
+def test_only_delivery_changes_can_reuse_packages(monkeypatch, change, allowed):
+    monkeypatch.setattr(ci_reuse, "git", lambda *args: change + "\0")
+    monkeypatch.setattr(ci_reuse.subprocess, "run", lambda *a, **kw: ci_reuse.subprocess.CompletedProcess(a, 0))
+    assert ci_reuse.eligible(SHA, SHA) == allowed
+
+
+def test_reuse_compares_native_build_recipe():
+    def workflow(**changes):
+        build = {"runs-on": "macos-26", "steps": ["build", "smoke-test"], **changes}
+        return {"jobs": {"build": build}}
+
+    before = ci_reuse.recipe(workflow())
+    assert before == ci_reuse.recipe(workflow(needs="packages", **{"if": "verify"}))
+    assert before != ci_reuse.recipe(workflow(**{"runs-on": "macos-26-intel"}))
+    assert before != ci_reuse.recipe(workflow(steps=["build"]))
+    assert before != ci_reuse.recipe(workflow() | {"env": {"CHANGED": "1"}})
+
+
+@pytest.mark.parametrize("outcome", ["verified", "wrong_sha", "bad_digest", "missing"])
+def test_only_verified_source_enables_ci_reuse(tmp_path, monkeypatch, outcome):
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setattr(ci_reuse, "git", lambda *args: SHA)
+    monkeypatch.setattr(ci_reuse, "eligible", lambda *args: True)
+    runs = [] if outcome == "missing" else [{"id": RUN_ID}]
+    monkeypatch.setattr(promote, "api", lambda *args: {"workflow_runs": runs})
+    monkeypatch.setattr(promote, "source_commit", lambda *args: "c" * 40 if outcome == "wrong_sha" else SHA)
+
+    def prepare(repo, run_id, sha, folder):
+        assert (repo, run_id, sha) == (REPO, RUN_ID, SHA)
+        if outcome == "bad_digest":
+            raise ValueError("digest mismatch")
+
+    monkeypatch.setattr(promote, "prepare_archives", prepare)
+    if outcome in ("wrong_sha", "bad_digest"):
+        with pytest.raises(ValueError):
+            ci_reuse.verify(REPO, SHA)
+        assert not outputs.exists()
+    else:
+        ci_reuse.verify(REPO, SHA)
+        if outcome == "verified":
+            assert outputs.read_text() == "verified=true\n"
+        else:
+            assert not outputs.exists()

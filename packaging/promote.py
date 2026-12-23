@@ -192,6 +192,25 @@ def promote(repo, sha, folder, notes, publish):
     print(result["html_url"])
 
 
+def source_commit(repo, run_id):
+    route = f"actions/runs/{run_id}"
+    run = api(repo, route)
+    # A successful rerun may retain artifacts from the original attempt.
+    jobs = api(repo, route + "/jobs?filter=latest&per_page=100")["jobs"]
+    return validate_run(run, jobs, repo)
+
+
+def prepare_archives(repo, run_id, sha, folder):
+    route = f"actions/runs/{run_id}"
+    items = api(repo, route + "/artifacts?per_page=100")["artifacts"]
+    validate_artifacts(items, run_id, sha)
+    for item in items:
+        blob = gh("api", f"repos/{repo}/actions/artifacts/{item['id']}/zip")
+        unpack(blob, item, folder)
+        print(f"Verified {item['name']} ({item['digest']})")
+    return release.prepare(folder, repo)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", type=int, required=True)
@@ -200,21 +219,11 @@ def main():
     if args.run_id <= 0 or os.environ["GITHUB_REF"] != "refs/heads/master":
         parser.error("Use a positive run ID and dispatch from master")
     repo = os.environ["GITHUB_REPOSITORY"]
-    route = f"actions/runs/{args.run_id}"
-    run = api(repo, route)
-    # A successful rerun may retain artifacts from the original attempt.
-    jobs = api(repo, route + "/jobs?filter=latest&per_page=100")["jobs"]
-    sha = validate_run(run, jobs, repo)
+    sha = source_commit(repo, args.run_id)
     check_target(repo, sha)
-    items = api(repo, route + "/artifacts?per_page=100")["artifacts"]
-    validate_artifacts(items, args.run_id, sha)
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
-        for item in items:
-            blob = gh("api", f"repos/{repo}/actions/artifacts/{item['id']}/zip")
-            unpack(blob, item, folder)
-            print(f"Verified {item['name']} ({item['digest']})")
-        notes = release.prepare(folder, repo)
+        notes = prepare_archives(repo, args.run_id, sha, folder)
         promote(repo, sha, folder, notes, args.publish)
 
 

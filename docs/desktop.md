@@ -202,6 +202,14 @@ change, an output switch (which must not send a PLL command), a restore and a
 USB unplug, all on a simulated clock. On Linux run it under `xvfb-run -a` when
 there is no display.
 
+CI can verify a tagged build again when only the publishing scripts, their
+tests, workflows or this guide change. It compares the native job definition
+and all package inputs to the tag, then checks the six archives from that
+tag's successful master run. The three Python test jobs still run. Changes
+to the application, dependencies, native build steps or release notes need
+a fresh build. Missing or expired artifacts also trigger the full matrix.
+A run that reused archives cannot itself supply packages for a release.
+
 Publishing a release
 --------------------
 
