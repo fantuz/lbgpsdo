@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Clock monitor · lbgpsdo</title>
+  <link rel="stylesheet" href="monitor.css">
+  <script type="module" src="monitor.mjs"></script>
+</head>
+<body>
+  <header>
+    <div class="wordmark">
+      <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+        <circle cx="20" cy="20" r="15"/><path d="M1 20h11l5-9 6 18 5-9h11" stroke-linejoin="round"/>
+        <circle cx="31" cy="9" r="5" fill="#f27d3c" stroke="#f7f7f3" stroke-width="2"/>
+      </svg>lbgpsdo
+    </div>
+    <span class="brand-note">GPS reference clocks</span>
+    <button class="help" id="guide" type="button" aria-haspopup="dialog">Connection guide <span aria-hidden="true">↗</span></button>
+  </header>
+  <main>
+    <div class="heading">
+      <h1>Clock monitor</h1>
+      <div class="actions">
+        <label class="picker" id="demo-picker">
+          <span>Demo</span>
+          <select aria-label="Simulation" id="scenario">
+            <option value="normal">Dual output</option>
+            <option value="warning">6.100 GHz warning</option>
+            <option value="mini">Mini clock</option>
+            <option value="unlocked">PLL unlocked</option>
+          </select>
+        </label>
+        <button id="refresh" type="button" hidden>Read settings</button>
+        <button id="connect" type="button" class="primary">Connect USB</button>
+      </div>
+    </div>
+    <noscript>Enable JavaScript and open this viewer over HTTPS or localhost.</noscript>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <section class="instrument" aria-label="Clock readings">
+      <div class="device">
+        <strong id="model">No clock</strong><span id="firmware"></span>
+        <span class="source" id="source">Waiting</span>
+      </div>
+      <div class="outputs">
+        <section>
+          <h2>Output 1 <span id="out1"></span></h2>
+          <div class="reading"><span id="f1">—</span><small id="u1"></small></div>
+        </section>
+        <section id="channel2">
+          <h2>Output 2 <span id="out2"></span></h2>
+          <div class="reading"><span id="f2">—</span><small id="u2"></small></div>
+        </section>
+      </div>
+      <dl class="signals">
+        <div><dt>PLL</dt><dd id="pll">—</dd></div>
+        <div><dt>Clock GPS flag</dt><dd id="gps">—</dd></div>
+        <div><dt>Loss count</dt><dd id="loss">—</dd></div>
+        <div><dt>Drive level</dt><dd id="drive">—</dd></div>
+      </dl>
+    </section>
+    <p id="warning" role="status" class="notice" hidden></p>
+    <div class="lower">
+      <section class="panel history">
+        <div class="line"><h2>Lock history</h2><span id="sample">Last 60 seconds</span></div>
+        <div class="track"><span>PLL</span><div id="pll-bars"></div></div>
+        <div class="track"><span>GPS flag</span><div id="gps-bars"></div></div>
+        <div class="scale"><span>−60 s</span><span>−30 s</span><span>Now</span></div>
+        <div class="legend"><span>Locked</span><span>Unlocked</span><span>No report</span></div>
+      </section>
+      <section class="panel">
+        <h2>Clock details</h2>
+        <dl class="details">
+          <div><dt>Oscillator</dt><dd id="osc">—</dd></div>
+          <div><dt>Status report</dt><dd id="length">—</dd></div>
+          <div><dt>Access</dt><dd>Read only</dd></div>
+        </dl>
+      </section>
+    </div>
+    <footer>Output frequencies are calculated from clock settings. The clock’s GPS flag alone cannot confirm a receiver fix.</footer>
+  </main>
+  <dialog aria-labelledby="guide-title">
+    <h2 id="guide-title">Connect a classic clock</h2>
+    <p>Use a desktop browser with WebHID, such as Chrome or Edge. Open the viewer over HTTPS or localhost. On Linux, check the project’s udev rule.</p>
+    <p>Close other clock tools. Select <b>Connect USB</b> and choose an LBE-1418 family or Mini clock. Use the desktop tools for LBE-142x devices.</p>
+    <p>The monitor reads status reports and requests the settings once. Choose <b>Read settings</b> to refresh them. It sends no output changes or receiver requests. The history stays in this tab.</p>
+    <p>Hardware support is experimental. The demo works without USB permission.</p>
+    <button id="done" class="primary" type="button">Close guide</button>
+  </dialog>
+</body>
+</html>

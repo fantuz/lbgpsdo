@@ -1,0 +1,117 @@
+:root {
+  --ink: #132930;
+  --muted: #53666b;
+  --line: #d8deda;
+  --teal: #007568;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font: 16px/1.45 "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: #f7f7f3;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, dl, dd { margin: 0 }
+header, main { width: min(1100px, 91%); margin: auto }
+header, .wordmark, .heading, .actions, .picker, .device, .reading, .line, .legend, .scale,
+.details div { display: flex; align-items: center }
+header { height: 84px; border-bottom: 1px solid var(--line); gap: 22px }
+.wordmark { font-size: 24px; font-weight: 750; letter-spacing: -.055em; gap: 8px }
+.wordmark svg { width: 40px }
+.brand-note, .line span, footer { color: var(--muted); font-size: 14px }
+button, select { cursor: pointer; font-family: inherit; font-weight: 600; font-size: 14px; color: var(--ink) }
+button, .picker { border-radius: 9px; border: 1px solid #bac5c1; background: white; height: 46px }
+button { padding: 0 20px }
+button:hover, .picker:hover { border-color: var(--ink) }
+button:disabled { cursor: wait; opacity: .7 }
+:focus-visible { outline: 3px solid #e88a3c; outline-offset: 3px }
+.help { background: none; border: 0; padding: 0; margin-left: auto }
+.help span { margin-left: 6px; color: var(--teal); font-size: 18px }
+.help:hover { text-decoration: underline }
+.heading, .line, .scale, .details div { justify-content: space-between }
+.heading { margin: 38px 0 24px; gap: 16px; flex-wrap: wrap }
+h1 { font-size: clamp(34px, 4.1vw, 52px); letter-spacing: -.055em; line-height: 1.15 }
+.actions { gap: 12px; flex-wrap: wrap }
+.picker { font-size: 14px; padding: 0 12px 0 16px; gap: 12px; color: var(--muted) }
+select { background: none; padding: 0 4px; border: 0; height: 100% }
+.primary { background: var(--teal); color: white; border-color: var(--teal) }
+.primary:hover { background: #005849 }
+.instrument {
+  color: #f9fffb;
+  padding: 0 36px;
+  border-radius: 20px;
+  background-color: #102831;
+  background-image: linear-gradient(90deg, #ffffff04 1px, transparent 1px),
+                    linear-gradient(#ffffff04 1px, transparent 1px);
+  background-size: 24px 24px;
+  box-shadow: 0 6px 15px #162b3610;
+}
+.device { gap: 18px; padding: 21px 0; border-bottom: 1px solid #385058 }
+.device strong { font-size: 18px }
+#firmware { font-size: 14px; color: #b5c9ce }
+.source { margin-left: auto; font: 600 13px var(--mono); color: #ffd7ae; display: flex; align-items: center; gap: 8px }
+.source::before, .good::before, .caution::before, .off::before, .legend span::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor
+}
+.outputs { display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; padding: 32px 0 }
+.outputs section:nth-child(2) { border-left: 1px solid #385058; padding-left: 8% }
+.outputs h2, .signals dt { font-size: 15px; font-weight: 500; color: #b5c9ce }
+.outputs h2 span { margin-left: 12px; font-size: 14px; font-weight: 600 }
+.good { color: #72e6be }
+.caution { color: #ffb471 }
+.off { color: #c2cbd0 }
+.good::before, .caution::before, .off::before { margin: 0 8px 2px 0 }
+.reading { align-items: baseline; gap: 12px; line-height: 1.25; margin-top: 10px }
+.reading span { font: 500 clamp(23px, 5vw, 61px)/1.15 var(--mono); letter-spacing: -.065em }
+.reading small { font-size: clamp(16px, 1.8vw, 22px); color: #b5c9ce }
+.signals { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid #385058; padding: 22px 0 26px; gap: 18px }
+.signals dd { font-size: 20px; font-weight: 600; margin-top: 5px }
+.lower { display: grid; grid-template-columns: 1.6fr 1fr; gap: 20px; margin: 22px 0 }
+.panel, dialog { border: 1px solid var(--line); background: white; padding: 24px 28px; border-radius: 16px }
+h2 { font-size: 21px; letter-spacing: -.025em }
+.line, .panel > h2 { margin-bottom: 20px }
+.track { display: grid; grid-template-columns: 80px 1fr; font-size: 14px; margin-top: 9px }
+.track div { display: grid; grid-template-columns: repeat(60, 1fr); gap: 2px }
+.track i { background: #dce2df; border-radius: 2px }
+.track .locked, .legend span:first-child::before { background: #008977 }
+.track .unlocked, .legend span:nth-child(2)::before { background: #df712f }
+.scale { margin: 8px 0 18px 80px; font: 12px var(--mono); color: var(--muted) }
+.legend { gap: 16px; font-size: 13px; color: var(--muted) }
+.legend span::before { margin-right: 6px; background: #dce2df }
+.details div { font-size: 15px; padding: 10px 0 }
+.details div + div { border-top: 1px solid #e3e7e5 }
+.details dt { color: var(--muted) }
+.details dd { font-weight: 600; font-variant-numeric: tabular-nums }
+.details div:last-child dd { color: var(--teal) }
+footer { padding-bottom: 32px }
+.notice { padding: 12px 16px; background: #fff0d9; border-left: 4px solid #da722e; border-radius: 5px; font-size: 15px }
+dialog { max-width: min(92%, 460px); color: var(--ink) }
+dialog::backdrop { background: #1028319c }
+@media (max-width: 860px) {
+  header { height: 70px }
+  .heading { margin-top: 26px }
+  .lower { grid-template-columns: 1fr }
+  .instrument { padding: 0 22px }
+  .brand-note { display: none }
+}
+@media (max-width: 680px) {
+  .outputs { grid-auto-flow: row; gap: 20px; padding: 20px 0 }
+  .outputs section:nth-child(2) { padding-left: 0; border-left: none }
+  .signals { grid-template-columns: repeat(2, 1fr); padding: 18px 0 }
+  .reading { margin-top: 4px }
+  .reading span { font-size: clamp(26px, 10vw, 49px) }
+  .panel { padding: 20px 16px }
+  .device { gap: 6px 12px; flex-wrap: wrap; padding: 14px 0 }
+  #firmware:not(:empty) { order: 3; width: 100% }
+  .actions { gap: 8px; width: 100% }
+  .actions > * { flex: auto }
+  .picker { justify-content: space-between; padding: 0 6px; gap: 2px }
+  .track { grid-template-columns: 62px 1fr }
+  .track div { gap: 1px }
+  .scale { margin-left: 62px }
+  .legend { gap: 8px; font-size: 12px; flex-wrap: wrap }
+  .line { flex-wrap: wrap; gap: 6px }
+  button { padding: 0 12px }
+  .help { font-size: 13px }
+  .wordmark { font-size: 20px; gap: 5px }
+  .wordmark svg { width: 30px }
+}
