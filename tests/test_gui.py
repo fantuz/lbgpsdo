@@ -270,6 +270,96 @@ def test_simulated_clock_with_unreadable_settings(sim):
 # Sessions on the simulated clock
 #
 
+@pytest.fixture
+def high_oscillator(sim):
+    # Divider example from hamarituc/lbgpsdo#3 on a simulated dual-output
+    # clock. Both outputs are 10 MHz and only the oscillator check fails.
+    h = sim("ublox7")
+    g = GPSDO()
+    g.update(out1=True, out2=True, level=3, fin=97600, n3=1, n2_hs=10,
+             n2_ls=6250, n1_hs=5, nc1_ls=122, nc2_ls=122, skew=0, bw=9)
+    h.clocks[0]._load(g)
+    s = session(h)
+    try:
+        yield s, h.clocks[0]
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("edit, commands", [
+    (dict(out2=False), [1]), (dict(level=2), [3]), (dict(out1=False, level=1), [3, 1]),
+])
+def test_output_only_keeps_existing_oscillator(high_oscillator, backups, monkeypatch, platform, edit, commands):
+    monkeypatch.setattr(sys, "platform", platform)
+    s, dev = high_oscillator
+    before = s.snapshot()
+    assert set(before['errors']) == {'fosc'}
+    assert before['freq']['fosc'] == 6100000000
+    fout = before['freq']['fout1'], before['freq']['fout2']
+    assert fout == (10000000, 10000000)
+    wanted = dict(out1=True, out2=True, level=3, f1=fout[0], f2=fout[1])
+    wanted.update(edit)
+    target, changes, freq = gui.plan_change(before['config'], fout, wanted)
+    assert not gui.changes_pll(changes) and freq == before['freq']
+    warning = gui.review_warning(changes, freq)
+    assert "6.100 GHz" in warning and "unchanged" in warning
+    path = s.write(before['config'], target)
+    assert [c[1] for c in dev.commands] == commands
+    assert gui.load_settings_file(path)[0] == before['config']
+    after = s.snapshot()
+    assert after['config'] == dict(before['config'], **edit)
+    assert after['errors'] == before['errors']
+
+
+def test_oscillator_limits_still_apply_to_restore_pll_and_cli(high_oscillator, backups):
+    s, dev = high_oscillator
+    current = s.snapshot()['config']
+    with pytest.raises(GPSDOConfigurationException, match="fosc"):
+        gui.plan_config(current, dict(current, out2=False))
+    with pytest.raises(GPSDOConfigurationException, match="fosc"):
+        s.write(current, dict(current, bw=8, out2=False))
+    s.device.update(**dict(current, out2=False))
+    with pytest.raises(GPSDOConfigurationException, match="fosc"):
+        s.device.write()
+    assert not dev.commands
+
+
+def test_frequency_edit_from_high_oscillator_needs_valid_new_plan(high_oscillator, backups):
+    s, dev = high_oscillator
+    current = s.snapshot()['config']
+    target, changes, freq = gui.plan_change(current, (10000000, 10000000),
+                                            dict(out1=True, out2=True, level=3, f1=10000000, f2=25000000))
+    assert GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX
+    assert gui.review_warning(changes, freq) == gui.PLL_WARNING
+    s.write(current, target)
+    assert [c[1] for c in dev.commands] == [4]
+    assert not s.snapshot()['errors']
+
+
+def test_output_only_does_not_hide_other_errors(high_oscillator):
+    s, dev = high_oscillator
+    current = dict(s.snapshot()['config'], skew=121)
+    with pytest.raises(GPSDOConfigurationException, match="skew"):
+        gui.plan_change(current, (10000000, 10000000),
+                        dict(out1=True, out2=False, level=3, f1=10000000, f2=10000000))
+    assert not dev.commands
+
+
+def test_stale_controls_after_backup_send_nothing(high_oscillator, backups, monkeypatch):
+    s, dev = high_oscillator
+    current = s.snapshot()['config']
+    original = gui.write_backup
+    def change_during_backup(*args, **kwargs):
+        path = original(*args, **kwargs)
+        dev.state[20] = 8  # PLL bandwidth changed after the review
+        return path
+    monkeypatch.setattr(gui, "write_backup", change_during_backup)
+    with pytest.raises(gui.WriteCheckError, match="changed"):
+        s.write(current, dict(current, out2=False))
+    assert not dev.commands
+
+
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_write_backs_up_writes_and_reads_back(sim, backups, platform, monkeypatch):
     monkeypatch.setattr(sys, "platform", platform)

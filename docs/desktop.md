@@ -112,6 +112,24 @@ write…*:
 5. The new settings are written and read back. A difference is reported
    together with the backup file.
 
+### When the existing oscillator setting is outside the checked range
+
+The internal oscillator frequency is calculated from the clock's divider
+settings. For example, a clock can report two 10 MHz outputs while its
+dividers imply 6.100 GHz internally. The app checks the oscillator against
+4.85–5.67 GHz. The GPS fix and PLL lock indicators are separate checks.
+
+If this is the only warning, you can review a change to the output switches
+or drive level while leaving both frequencies alone. The dialog shows the
+warning and the app sends only the requested control reports. It checks the
+clock again after saving the backup and stops if the settings have changed.
+The oscillator warning remains until the reported settings change.
+
+Frequency edits, presets and file restores still require a valid plan.
+An automatic backup records the existing settings even when their oscillator
+value would prevent restoring the file. To undo a switch or drive change
+with the same dividers, review the previous control settings in the editor.
+
 The drive level applies to both outputs. The window shows the peak to peak
 voltage measured into 50 Ω on one LBE-1418 at 10 MHz. Terminate cables with
 50 Ω: an open cable swings much higher.
@@ -202,16 +220,47 @@ change, an output switch (which must not send a PLL command), a restore and a
 USB unplug, all on a simulated clock. On Linux run it under `xvfb-run -a` when
 there is no display.
 
+CI can verify a tagged build again when only the publishing scripts, their
+tests, workflows or this guide change. It compares the native job definition
+and all package inputs to the tag, then checks the six archives from that
+tag's successful master run. The three Python test jobs still run. Changes
+to the application, dependencies, native build steps or release notes need
+a fresh build. Missing or expired artifacts also trigger the full matrix.
+A run that reused archives cannot itself supply packages for a release.
+
 Publishing a release
 --------------------
 
-1. Set `__version__` in `lbgpsdo.py` (and `lbe142x.py`) and add
-   `docs/releases/vX.Y.Z.md`.
-2. Merge to `master` with a green *CI gate*.
-3. Run the *CI* workflow on `master` from the Actions tab with *publish*
-   ticked (or `gh workflow run ci.yml -f publish=true`).
+Use **Publish verified packages** to release the native archives that already
+passed CI. This workflow runs on one Linux runner and needs no new builds.
 
-The publish job takes the six archives of that run, checks them, writes
-`SHA256SUMS` and copies without the version in the name, creates the tag and a
-draft release on the tested commit, uploads everything, checks the upload and
-then publishes the release.
+1. Set `__version__` in both `lbgpsdo.py` and `lbe142x.py`. Add
+   `docs/releases/vX.Y.Z.md` and merge to `master` after CI passes.
+2. In **Actions → CI**, open the successful **push** run for that commit on
+   `master`. Copy the number after `/actions/runs/` in the URL. Use the run
+   ID even if some jobs passed on a later attempt.
+3. In **Actions → Publish verified packages → Run workflow**, select
+   `master`, enter the run ID and leave **Publish** unchecked for a read-only
+   preview. Repeat with **Publish** checked to publish. The CLI equivalents
+   for the v0.4.4 run are shown below.
+
+```sh
+gh workflow run publish.yml --ref master -f run_id=51255962763
+gh workflow run publish.yml --ref master -f run_id=51255962763 -f publish=true
+```
+
+The workflow requires a successful test matrix, six native builds and the
+CI gate from this repository. For an older commit, its version tag must
+already resolve to the tested commit on the history of `master`, and both
+CLI versions and the curated notes must still match. A new untagged version
+must come from the current tip of `master`.
+
+The publisher checks each Actions artifact's digest and archive name, then
+creates stable download aliases and `SHA256SUMS`. It can resume a matching
+private draft. It only uploads missing files and compares all uploaded names,
+sizes and SHA-256 digests before making the release public. A conflicting draft,
+expired package or unexpected file stops publication. A completed public
+release cannot be replaced by this workflow.
+
+To build everything again for the current version, the original **CI**
+workflow still accepts `gh workflow run ci.yml --ref master -f publish=true`.

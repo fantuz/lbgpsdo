@@ -1993,6 +1993,12 @@ class GPSDODevice(GPSDO):
             buf[20:21] = struct.pack("<B", self.bw        )[0:1]
             self._send(buf)
 
+        self._write_controls(update_level, update_output)
+
+
+    def _write_controls(self, update_level, update_output):
+        """Send only the selected drive and enable reports, never PLL data."""
+
         # Upload drive level.
         if update_level:
             time.sleep(self.COMMAND_DELAY)

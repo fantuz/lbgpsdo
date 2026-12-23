@@ -1,6 +1,6 @@
 name: CI
 
-# Tests on every push and pull request, packaged desktop builds for six
+# Tests on each push and pull request, desktop package verification on six
 # platforms, and (on request) the GitHub release. See docs/desktop.md.
 
 on:
@@ -56,7 +56,34 @@ jobs:
       - name: Package builds
         run: python -m build --sdist --wheel --outdir dist .
 
+  packages:
+    name: Check for reusable tagged packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify previous builds for publishing-only changes
+        id: verify
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'master' &&
+           github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 packaging/ci_reuse.py
+
   build:
+    needs: packages
+    if: needs.packages.outputs.verified != 'true'
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -111,16 +138,20 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [test, build]
+    needs: [test, packages, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every job passed
+      - name: Require tests and verified or freshly built native packages
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS"
-          echo "$RESULTS" | jq -e 'to_entries | all(.value.result == "success")'
+          echo "$RESULTS" | jq -e '
+            .test.result == "success" and .packages.result == "success" and
+            (if .packages.outputs.verified == "true"
+             then .build.result == "skipped"
+             else .build.result == "success" end)'
 
   publish:
     name: Publish release
