@@ -28,7 +28,7 @@ import sys
 import time
 
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
