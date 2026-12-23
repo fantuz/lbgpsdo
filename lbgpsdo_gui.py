@@ -387,6 +387,7 @@ def write_backup(device, config, path = None, reason = None):
     :returns: Path of the file.
     """
 
+    lbgpsdo._verify_identity(device, lbgpsdo._hid())
     data = { k: config[k] for k in CONFIG_KEYS }
     meta = \
     {
@@ -440,12 +441,11 @@ def load_settings_file(path):
     except OSError as e:
         raise GPSDOConfigurationException({ 'file': "Cannot read %s: %s" % ( path, e ) })
     if isinstance(data, dict) and 'f1' in data:
-        return data, {}
+        return data, data.get('meta', {})
     config = lbgpsdo.config_from_json(data)
     if not config:
         raise GPSDOConfigurationException({ 'file': "%s holds no clock settings." % path })
-    meta = data.get('meta') if isinstance(data.get('meta'), dict) else {}
-    return config, meta
+    return config, data.get('meta', {})
 
 
 def config_with(current, data):
@@ -525,6 +525,7 @@ class ClockSession(object):
         """
 
         d = self.device
+        lbgpsdo._verify_identity(d, lbgpsdo._hid())
         now = d.read_config(update = False)
         if now != expected:
             raise WriteCheckError("The clock's settings changed since you reviewed them. "
@@ -1238,7 +1239,12 @@ class App(object):
 
     def _on_preset(self, _event = None):
         p = self.presets.get(self.preset_var.get())
-        if not p:
+        if not p or not self.session:
+            return
+        try:
+            lbgpsdo.check_backup_target(p.get('meta', {}), self.session.identity['serial'], self.session.identity['usb_id'])
+        except GPSDOConfigurationException as e:
+            self.show_error("Cannot use this preset", error_text(e))
             return
         if 'f1' not in p:
             # Saved settings: write them as they are, through the review.
@@ -1287,6 +1293,7 @@ class App(object):
         fout = ( ( snap['freq'] or {} ).get('fout1'), ( snap['freq'] or {} ).get('fout2') )
         self.write_button.configure(text = "Computing…")
         self._set_editor_state(False)
+        self._plan_session = self.session
         self._plan_source = None
         self._plan_base = snap['config']
         self.submit('plan', plan_change, snap['config'], fout, wanted, self.session.identity['single'])
@@ -1295,6 +1302,7 @@ class App(object):
     def _review_data(self, data, source):
         if not self.session or not self.snapshot or self.busy():
             return
+        self._plan_session = self.session
         current = self.snapshot['config']
         self._set_editor_state(False)
         self._plan_source = source
@@ -1304,8 +1312,11 @@ class App(object):
 
     def _on_plan(self, ok, value):
         self.write_button.configure(text = "Review and write…")
-        source, base = self._plan_source, self._plan_base
-        self._plan_source = self._plan_base = None
+        session, source, base = self._plan_session, self._plan_source, self._plan_base
+        self._plan_session = self._plan_source = self._plan_base = None
+        if session is not self.session:
+            self.log("Clock changed during review. Nothing written.")
+            return
         if not ok:
             self._set_editor_state(True)
             self.show_error("These settings do not work", error_text(value))
@@ -1324,8 +1335,12 @@ class App(object):
             self._set_editor_state(True)
             self.log("Change cancelled.")
             return
+        # Tk keeps processing device events during the confirmation dialog.
+        if session is not self.session:
+            self.log("Clock changed during confirmation. Nothing written.")
+            return
         self.log("Writing: " + "; ".join(lines))
-        self.submit('write', self.session.write, base, new)
+        self.submit('write', session.write, base, new)
 
 
     def _confirm_dialog(self, lines, warning):
@@ -1342,7 +1357,7 @@ class App(object):
         if not ok:
             self.log("Writing failed: %s" % error_text(value))
             self.show_error("Writing failed", error_text(value))
-            if isinstance(value, GPSDODeviceError):
+            if isinstance(value, GPSDODeviceError) and not isinstance(value, lbgpsdo.GPSDOIdentityError):
                 self._lost(value)
             else:
                 self._set_editor_state(True)
@@ -1358,12 +1373,13 @@ class App(object):
     def backup_to_file(self):
         if not self.session or self.busy():
             return
-        name = "%s-%s.json" % ( re.sub(r"[^A-Za-z0-9_-]+", "_", self.session.identity['serial'] or "") or "clock",
+        session = self.session
+        name = "%s-%s.json" % ( re.sub(r"[^A-Za-z0-9_-]+", "_", session.identity['serial'] or "") or "clock",
                                 time.strftime("%Y%m%d-%H%M%S") )
         path = filedialog.asksaveasfilename(parent = self.root, title = "Back up settings", initialfile = name,
                                             defaultextension = ".json", filetypes = [ ( "Settings", "*.json" ) ])
-        if path:
-            self.submit('backup', self.session.save_backup, path)
+        if path and session is self.session:
+            self.submit('backup', session.save_backup, path)
 
 
     def _on_backup(self, ok, value):
@@ -1376,23 +1392,25 @@ class App(object):
     def restore_from_file(self):
         if not self.session or self.busy():
             return
+        session = self.session
         directory = backup_dir()
         path = filedialog.askopenfilename(parent = self.root, title = "Restore settings",
                                           initialdir = directory if os.path.isdir(directory) else None,
                                           filetypes = [ ( "Settings", "*.json" ), ( "All files", "*" ) ])
-        if path:
+        if path and session is self.session:
             self.restore_file(path)
 
 
     def restore_file(self, path):
+        if not self.session:
+            return
         try:
             data, meta = load_settings_file(path)
+            lbgpsdo.check_backup_target(meta, self.session.identity['serial'], self.session.identity['usb_id'])
         except GPSDOConfigurationException as e:
             self.show_error("Cannot use this file", error_text(e))
             return
         source = "file %s" % os.path.basename(path)
-        if meta.get('serial') not in ( None, self.session.identity['serial'] ):
-            source += ", saved from clock %s" % meta['serial']
         self._review_data(data, source)
 
 

@@ -44,6 +44,8 @@ and needs no Python installation:
 The builds are not signed. The [desktop app guide](docs/desktop.md) explains
 the first start on each system, what the window shows, how changes are made
 safe, and how to try it with a simulated clock (*Clock > Simulated clock*).
+See [clock identity and read-back checks](docs/clock-safety.md) before
+changing a real reference.
 
 Installation
 ------------
@@ -79,12 +81,13 @@ $ pip install -r requirements.txt
 The desktop app (`lbgpsdo_gui.py`, `lbgpsdo-gui`) also needs tkinter, which
 Debian and Ubuntu ship as `python3-tk`.
 
-Every command and the desktop app can run against a simulated clock instead
-of hardware: set the environment variable `LBGPSDO_SIMULATE` to `normal`,
+The classic `lbgpsdo` commands and desktop app can simulate a clock.
+Set the environment variable `LBGPSDO_SIMULATE` to `normal`,
 `ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix`,
 `fw105` (firmware 1.05, whose status reports have no room for receiver data)
 or `mini`, or a comma separated list of them. Settings written to a simulated
-clock live in memory only.
+clock live in memory only. The separate `lbe142x` CLI refuses device access
+while this variable is set because it has no simulator.
 
 ```
 $ LBGPSDO_SIMULATE=ublox7 ./lbgpsdo.py status
@@ -478,8 +481,9 @@ $ ./lbgpsdo.py modify --nc1-ls 12 --disable-out2
 
 After writing, every command reads the configuration back and fails if the
 device reports different values. `--no-verify` skips that check. This applies
-to `modify`, `restore`, `analyze`, `compute` and `preset apply`. Commands are
-retried up to three times when the firmware answers with a transient error.
+to `modify`, `restore`, `analyze`, `compute` and `preset apply`. Reads can
+take up to three attempts. Commands that change the clock are sent once
+after checking its USB identity, even with `--no-verify`.
 
 To see the available parameters use the help feature of the command.
 
@@ -638,9 +642,10 @@ writes to stdout.
 ```
 
 The file also holds a `meta` object with the serial number, model, firmware,
-output frequencies, time and tool version. It is for reference only;
-`restore` ignores it, apart from a note when the backup comes from another
-device.
+output frequencies, time and tool version. The serial and USB model bind
+the backup to that clock. Older files without metadata still work. See
+[restoring a replacement clock](docs/clock-safety.md#replacement-clocks)
+for the explicit same-model migration option.
 
 You can even modify the file yourself with a text editor. `restore` checks the
 types of all values (an integer must not be written as `true` or `"6000000"`)
@@ -1012,13 +1017,15 @@ Windows has not been tried.
 Firmware 1.05 of the LBE-1418 sends status reports of 2 bytes, without room
 for receiver data, where 1.17 has 64. Since 0.4.1 lbgpsdo sends no receiver
 query to such a clock (see
-[Which firmware passes receiver data on](#which-firmware-passes-receiver-data-on));
-this was tested against the simulated clock, not yet on the real one.
+[Which firmware passes receiver data on](#which-firmware-passes-receiver-data-on)).
+The simulated clock checks that no query is sent. A Windows 11 operator
+also [confirmed the read-only behaviour on firmware 1.05](https://github.com/fantuz/lbgpsdo/issues/10).
 
 Desktop app: built and smoke tested by CI on Windows, macOS and Linux (x64 and
 Arm64) against the simulated clock. It uses the code paths of `status`,
-`gps --poll`, `backup`, `restore` and `modify` listed above, but has not been
-run against a real clock yet.
+`gps --poll`, `backup`, `restore` and `modify` listed above. Read-only
+desktop checks on Windows 11 used a real LBE-1418 with firmware 1.05 and
+the 0.4.1 download. Desktop writes still need hardware verification.
 
 `lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
 them on a real LBE-1421. Since 0.4.0 it also works with Debian's

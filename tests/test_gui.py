@@ -270,7 +270,9 @@ def test_simulated_clock_with_unreadable_settings(sim):
 # Sessions on the simulated clock
 #
 
-def test_write_backs_up_writes_and_reads_back(sim, backups):
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_write_backs_up_writes_and_reads_back(sim, backups, platform, monkeypatch):
+    monkeypatch.setattr(sys, "platform", platform)
     h = sim()
     s = session(h)
     try:
@@ -279,8 +281,14 @@ def test_write_backs_up_writes_and_reads_back(sim, backups):
                                           dict(out1 = True, out2 = True, f1 = 10000000, f2 = 27000000, level = 2))
         path = s.write(snap['config'], new)
         after = s.snapshot()
+        data, meta = gui.load_settings_file(path)
+        lbgpsdo.check_backup_target(meta, s.identity['serial'], s.identity['usb_id'])
+        restore, _, _ = gui.plan_config(after['config'], gui.config_with(after['config'], data))
+        assert s.write(after['config'], restore) != path
+        assert s.snapshot()['config'] == snap['config']
     finally:
         s.close()
+    assert after['freq']['fout1'] == snap['freq']['fout1']
     assert after['freq']['fout2'] == 27000000 and after['config']['level'] == 2
     with open(path) as f:
         saved = json.load(f)
@@ -456,3 +464,123 @@ def test_window_smoke_test_under_xvfb():
     result = subprocess.run([ "xvfb-run", "-a", sys.executable, os.path.join(ROOT, "lbgpsdo_gui.py"), "--smoke-test" ],
                             capture_output = True, text = True, timeout = 120)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_session_refuses_changed_identity_before_backup(sim, backups):
+    h = sim()
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        h.clocks[0].serial = "0000000000"
+        with pytest.raises(lbgpsdo.GPSDOIdentityError):
+            s.write(snap['config'], dict(snap['config'], level = 3))
+        assert s.snapshot()['config'] == snap['config']
+        assert not h.clocks[0].commands and not backups.exists()
+    finally:
+        s.close()
+
+
+def test_foreign_restore_never_reaches_desktop_review(sim, tmp_path):
+    h = sim()
+    app = object.__new__(gui.App)
+    app.session = session(h)
+    errors = []
+    app.show_error = lambda title, msg: errors.append(msg)
+    try:
+        file = tmp_path / "foreign.json"
+        file.write_text(json.dumps(dict(level = 2, meta = dict(serial = "OTHER"))))
+        app.restore_file(str(file))
+        assert len(errors) == 1 and "another clock" in errors[0]
+        assert not h.clocks[0].commands
+    finally:
+        app.session.close()
+
+
+def test_review_cannot_cross_a_session_switch(sim):
+    from types import SimpleNamespace
+    h = sim("normal", "normal")
+    old, new = session(h), session(h, 1)
+    try:
+        app = object.__new__(gui.App)
+        app._plan_source = None
+        app._plan_session = app.session = old
+        app.snapshot = old.snapshot()
+        app._plan_base = config = app.snapshot['config']
+        app.write_button = SimpleNamespace(configure = lambda **kw: None)
+        app.log = lambda text: None
+        calls = []
+        app.submit = lambda *args: calls.append(args)
+        def swap(*args):
+            app.session = new
+            return True
+        app.confirm = swap
+        app._on_plan(True, gui.plan_config(config, dict(config, level = 3)))
+        assert app.session is new and not calls
+    finally:
+        old.close()
+        new.close()
+
+
+def test_backup_dialog_cannot_cross_a_session_switch(sim, monkeypatch, tmp_path):
+    h = sim("normal", "mini")
+    old, new = session(h), session(h, 1)
+    try:
+        app = object.__new__(gui.App)
+        app.root = None
+        app.busy = lambda: False
+        calls = []
+        app.submit = lambda *args: calls.append(args)
+        from types import SimpleNamespace
+        def select(**kwargs):
+            app.session = replacement
+            return str(tmp_path / "settings.json")
+        dialog = SimpleNamespace(asksaveasfilename = select)
+        monkeypatch.setattr(gui, 'filedialog', dialog, raising = False)
+        for replacement in (None, new, old):
+            app.session = old
+            app.backup_to_file()
+        assert calls == [ ( 'backup', old.save_backup, str(tmp_path / "settings.json") ) ]
+        h.clocks[0].serial = "OTHER"
+        with pytest.raises(lbgpsdo.GPSDOIdentityError):
+            old.save_backup(str(tmp_path / "settings.json"))
+        assert not (tmp_path / "settings.json").exists()
+    finally:
+        old.close()
+        new.close()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_desktop_backup_survives_cli_roundtrip(sim, backups, tmp_path, monkeypatch, capsys, platform):
+    """Exercise both driver report layouts, using the same simulated clock throughout."""
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setenv("LBGPSDO_PRESETS", str(tmp_path / "presets"))
+    h = sim()
+    clock = h.clocks[0]
+    initial = bytes(clock.state)
+    s = session(h)
+    try:
+        snap = s.snapshot()
+        backup = s.write(snap['config'], dict(snap['config'], level = 1))
+        assert [c[1] for c in clock.commands] == [3]  # drive only
+        assert s.snapshot()['config']['level'] == 1
+    finally:
+        s.close()
+
+    def checked(*args):
+        rc = lbgpsdo.main([*args, "--serial", clock.serial, "--json"])
+        captured = capsys.readouterr()
+        assert rc == 0, captured.err or captured.out
+        return json.loads(captured.out)
+
+    assert checked("preset", "save", "enabled")['ok']
+    assert checked("modify", "--disable-out2")['verified']
+    assert clock.state[0] == 1
+    assert checked("preset", "apply", "enabled", "-I", "-O")['verified']
+    assert clock.state[0] == 3
+    assert [c[1] for c in clock.commands] == [3, 1, 1]
+    before = bytes(clock.state)
+    assert not checked("restore", "-i", backup, "--pretend")['written']
+    assert bytes(clock.state) == before
+    assert checked("restore", "-i", backup)['verified']
+    assert bytes(clock.state) == initial
+    assert [c[1] for c in clock.commands] == [3, 1, 1, 3]
