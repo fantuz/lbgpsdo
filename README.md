@@ -227,6 +227,14 @@ Output 2:      25000000 Hz  level: NORMAL
 
 The LBE-1420 has one output and doesn't report whether it is enabled.
 
+On the LBE-1421, `detail` also shows the configured GNSS systems and receiver
+dynamic model when the status report contains those fields. Use the NMEA
+monitor below for live satellite data. The optional
+`receiver` object in `detail --json` and `status --json` includes `systems`,
+`gnss_mask`, `dynamic_code` and `dynamic_model`. Unconfirmed model codes keep
+their numeric value with a null model name. Short or zero-padded reports
+omit this object. Reading these fields sends no configuration commands.
+
 `detail --json` and `list --json` give the same as JSON. `status` prints one
 line per device; `status --check` exits with 0 if every device has GPS and
 PLL lock, 3 if not, and 1 if no device was found.
@@ -273,6 +281,10 @@ Configuration:
   --level2-normal    Output 2 drive normal level
   --no-verify        Don't read the status back after the change
 ```
+
+The upstream options `--out1-enable`, `--out1-disable`, `--out2-enable`
+and `--out2-disable` are aliases for `--enable1`, `--disable1`, `--enable2`
+and `--disable2` respectively. The same model checks apply to both spellings.
 
 #### Identify device
 

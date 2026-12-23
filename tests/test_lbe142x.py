@@ -161,6 +161,71 @@ def test_enable_flags_swapped(fake, capsys):
     assert rc == 0 and dev.sent[0][1] == 0x02 and dev.out1 and not dev.out2
 
 
+@pytest.mark.parametrize("output", [1, 2])
+@pytest.mark.parametrize("action", ["enable", "disable"])
+def test_upstream_output_aliases_send_the_same_command(fake, capsys, output, action):
+    reports = []
+    for option in ["--%s%d" % (action, output), "--out%d-%s" % (output, action)]:
+        dev = Fake142x(0x2444)
+        dev.out1 = dev.out2 = action == "disable"
+        fake(dev)
+        rc, _, err = run(capsys, "modify", option)
+        assert rc == 0, err
+        assert len(dev.sent) == 1 and dev.sent[0][0] == 0x01
+        reports.append(dev.sent[0])
+    assert reports[0] == reports[1]
+
+
+def test_output_alias_respects_1420_preflight(fake, capsys):
+    dev = Fake142x(0x2443)
+    fake(dev)
+    rc, out, _ = run(capsys, "modify", "--f1", "12000000", "--out2-enable")
+    assert rc == 2 and "only one output" in out
+    assert not dev.sent
+
+
+def test_1421_receiver_status_is_passive(fake, monkeypatch, capsys):
+    dev = Fake142x(0x2444)
+    fake(dev)
+    report = bytearray(dev.get_feature_report(0x4b, 60))
+    report[21:23] = bytes([0x4f, 0x02])
+    monkeypatch.setattr(dev, "get_feature_report", lambda *_: bytes(report))
+    rc, text, _ = run(capsys, "detail")
+    assert rc == 0 and "GPS, SBAS, Galileo, BeiDou, GLONASS (0x4f)" in text
+    assert "stationary (0x02)" in text
+    rc, out, _ = run(capsys, "status", "--json", "--check")
+    assert rc == 0
+    assert json.loads(out)[0]['receiver'] == {
+        'gnss_mask': 0x4f, 'systems': ["GPS", "SBAS", "Galileo", "BeiDou", "GLONASS"],
+        'dynamic_code': 2, 'dynamic_model': "stationary",
+    }
+    report[21:23] = bytes([0x88, 0x04])
+    rc, out, _ = run(capsys, "detail", "--json")
+    assert rc == 0
+    assert json.loads(out)[0]['receiver'] == {
+        'gnss_mask': 0x88, 'systems': ["BeiDou"], 'dynamic_code': 4, 'dynamic_model': None,
+    }
+    assert not dev.sent
+
+
+@pytest.mark.parametrize("pid", [0x2443, 0x2444, 0x226f])
+def test_receiver_extension_is_model_and_length_specific(fake, monkeypatch, pid):
+    dev = Fake142x(pid)
+    fake(dev)
+    report = dev.get_feature_report(0x4b, 60)
+    data = report[:21] + bytes([0x01, 0x00])
+    monkeypatch.setattr(dev, "get_feature_report", lambda *_: data)
+    with lbe142x.GPSDODevice.open() as clock:
+        if pid == 0x2444:
+            assert clock.asdict()['receiver']['dynamic_model'] == "portable"
+        else:
+            assert 'receiver' not in clock.asdict()
+        for data in (data[:22], data[:21], report):
+            assert 'receiver' not in clock.read()
+            assert "GNSS systems" not in clock.infotext()
+    assert not dev.sent
+
+
 def test_verify_mismatch(fake, capsys):
     dev = Fake142x(0x2444)
     dev.ignore = True

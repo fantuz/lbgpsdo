@@ -126,6 +126,12 @@ _OP_PLL      = 0x0b
 _OP_PPS      = 0x0c
 _STATUS_REPORT = 0x4b
 
+# LBE-1421 status report bytes 21 and 22, as read by upstream lbe142x.py.
+_GNSS_SYSTEMS = { 0x01: "GPS", 0x02: "SBAS", 0x04: "Galileo", 0x08: "BeiDou", 0x40: "GLONASS" }
+# Upstream uses different airborne codes when reading and writing. Keep
+# unconfirmed model codes numeric until a device capture resolves them.
+_DYNAMIC_MODELS = { 0x00: "portable", 0x02: "stationary" }
+
 
 
 class GPSDODeviceError(RuntimeError):
@@ -337,6 +343,12 @@ class GPSDODevice(object):
         self.f1         = struct.unpack("<I", buf[6:10])[0]
         self.fll        = bool(buf[18])
 
+        # Older firmware can return a short report or pad unused bytes.
+        # Clear the extension on every read so stale values cannot survive.
+        self.gnss = self.dynamic = None
+        if self.pid == 0x2444 and len(buf) >= 23 and buf[21:23] != b'\x00\x00':
+            self.gnss, self.dynamic = buf[21:23]
+
         if self.spec['outputs'] == 2:
             self.out1    = bool(status & 0x20)
             self.out2    = bool(status & 0x40)
@@ -356,12 +368,20 @@ class GPSDODevice(object):
         return self.asdict()
 
 
+    def gnss_systems(self):
+        """Names of the configured constellations and augmentation systems."""
+
+        if self.gnss is None:
+            return []
+        return [ name for bit, name in _GNSS_SYSTEMS.items() if self.gnss & bit ]
+
+
     def asdict(self):
         """
         Identity, status and configuration as JSON-ready data.
         """
 
-        return \
+        info = \
         {
             'vid':          self.vid,
             'pid':          self.pid,
@@ -399,6 +419,14 @@ class GPSDODevice(object):
                 },
             ] if self.spec['outputs'] == 2 else []),
         }
+        if self.gnss is not None:
+            info['receiver'] = {
+                'gnss_mask': self.gnss,
+                'systems': self.gnss_systems(),
+                'dynamic_code': self.dynamic,
+                'dynamic_model': _DYNAMIC_MODELS.get(self.dynamic),
+            }
+        return info
 
 
     def enable(self, out1, out2):
@@ -556,6 +584,10 @@ class GPSDODevice(object):
         result += "PLL lock:     %s\n" % ( "LOCKED"  if self.pll_lock else "unlocked" )
         result += "Antenna:      %s\n" % ( "OK"      if self.ant_ok   else "short-circuit" )
         result += "Mode:         %s\n" % ( "FLL"     if self.fll      else "PLL" )
+        if self.gnss is not None:
+            systems = ", ".join(self.gnss_systems()) or "none recognized"
+            result += "GNSS systems: %s (0x%02x)\n" % ( systems, self.gnss )
+            result += "Dyn. model:   %s (0x%02x)\n" % ( _DYNAMIC_MODELS.get(self.dynamic, "unknown"), self.dynamic )
         result += "\n"
 
         result += "Output settings\n"
@@ -971,14 +1003,14 @@ def parser_add_config(p):
                    help = "Save the frequencies to flash memory (default: temporary until power off)")
     c.add_argument('--pll', dest = 'pll', action = 'store_const', const = True, help = "Set PLL mode")
     c.add_argument('--fll', dest = 'pll', action = 'store_const', const = False, help = "Set FLL mode")
-    c.add_argument('--enable1', dest = 'out1', action = 'store_const', const = True, help = "Enable output 1")
-    c.add_argument('--disable1', dest = 'out1', action = 'store_const', const = False, help = "Disable output 1")
+    c.add_argument('--enable1', '--out1-enable', dest = 'out1', action = 'store_const', const = True, help = "Enable output 1")
+    c.add_argument('--disable1', '--out1-disable', dest = 'out1', action = 'store_const', const = False, help = "Disable output 1")
     c.add_argument('--pps-enable', dest = 'pps', action = 'store_const', const = True, help = "Enable PPS signal on output 1 (LBE-1421/1423)")
     c.add_argument('--pps-disable', dest = 'pps', action = 'store_const', const = False, help = "Disable PPS signal on output 1 (LBE-1421/1423)")
     c.add_argument('--level1-low', dest = 'out1low', action = 'store_const', const = True, help = "Output 1 drive low level")
     c.add_argument('--level1-normal', dest = 'out1low', action = 'store_const', const = False, help = "Output 1 drive normal level")
-    c.add_argument('--enable2', dest = 'out2', action = 'store_const', const = True, help = "Enable output 2")
-    c.add_argument('--disable2', dest = 'out2', action = 'store_const', const = False, help = "Disable output 2")
+    c.add_argument('--enable2', '--out2-enable', dest = 'out2', action = 'store_const', const = True, help = "Enable output 2")
+    c.add_argument('--disable2', '--out2-disable', dest = 'out2', action = 'store_const', const = False, help = "Disable output 2")
     c.add_argument('--level2-low', dest = 'out2low', action = 'store_const', const = True, help = "Output 2 drive low level")
     c.add_argument('--level2-normal', dest = 'out2low', action = 'store_const', const = False, help = "Output 2 drive normal level")
     c.add_argument('--no-verify', dest = 'verify', action = 'store_false', default = True,
