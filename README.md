@@ -285,6 +285,26 @@ Configuration:
 The upstream options `--out1-enable`, `--out1-disable`, `--out2-enable`
 and `--out2-disable` are aliases for `--enable1`, `--disable1`, `--enable2`
 and `--disable2` respectively. The same model checks apply to both spellings.
+Opposing settings for one output, drive level, PPS or clock mode return
+exit code 2 before opening the clock. Both CLIs reject conflicting output
+switches, including mixed spellings of the LBE-142x options.
+
+For automation, `lbe142x modify --json` returns a single JSON object.
+`ok` reports whether the command completed successfully. Require
+`verified: true` if every requested setting must match the clock's read-back.
+
+| `verification` | Meaning |
+| --- | --- |
+| `verified` | Every requested setting matched. |
+| `partial` | The readable settings matched. The LBE-1420 cannot report its output switch. |
+| `unavailable` | Only the LBE-1420 output switch was requested. Check the output independently. |
+| `skipped` | Verification was disabled or no settings were requested. |
+| `mismatch` | A readable setting differed. The same object includes `error` and the expected and observed values in `mismatch`. The process exits with code 1. |
+
+`unverifiable` lists requested fields the device cannot report, such as
+`out1` on the LBE-1420. In text mode the CLI warns on standard error.
+A successful read-back checks the settings reported by the clock. Checking
+the physical output requires an independent measurement.
 
 #### Identify device
 
@@ -655,7 +675,11 @@ writes to stdout.
 
 The file also holds a `meta` object with the serial number, model, firmware,
 output frequencies, time and tool version. The serial and USB model bind
-the backup to that clock. Older files without metadata still work. See
+the backup to that clock. If the saved settings fail the standard restore
+checks, `meta.restore_warning` explains why. The desktop warns before the
+change and after a manual save. The CLI prints the warning on standard
+error when saving such a configuration. Keep the file for reference.
+Older files without metadata still work. See
 [restoring a replacement clock](docs/clock-safety.md#replacement-clocks)
 for the explicit same-model migration option.
 

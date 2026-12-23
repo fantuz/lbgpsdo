@@ -107,8 +107,10 @@ write…*:
    lock for that time. *Cancel* is the default button.
 3. The current settings are saved to the backups folder, in the format of
    `lbgpsdo backup`.
-4. If the clock's settings changed since you reviewed them (another program,
-   for example), nothing is written.
+4. The app checks the reviewed settings again after the backup, including
+   for frequency changes and restores. If it detects a change, it stops
+   before sending any settings. Refresh and review the change again.
+   Use only one writer at a time. USB reads and writes are separate operations.
 5. The new settings are written and read back. A difference is reported
    together with the backup file.
 
@@ -126,9 +128,12 @@ clock again after saving the backup and stops if the settings have changed.
 The oscillator warning remains until the reported settings change.
 
 Frequency edits, presets and file restores still require a valid plan.
-An automatic backup records the existing settings even when their oscillator
-value would prevent restoring the file. To undo a switch or drive change
-with the same dividers, review the previous control settings in the editor.
+The review dialog warns when standard restore would reject the automatic
+backup. This can happen even if the new frequency plan is valid. A manual
+save shows the warning after the file is written. Both files include the
+reason in `meta.restore_warning`. Keep them for reference. To undo a switch
+or drive change with the same dividers, review the previous control settings
+in the editor. A restore always validates the settings again.
 
 The drive level applies to both outputs. The window shows the peak to peak
 voltage measured into 50 Ω on one LBE-1418 at 10 MHz. Terminate cables with
