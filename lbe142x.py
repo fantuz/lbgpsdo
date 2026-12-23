@@ -528,7 +528,9 @@ class GPSDODevice(object):
         (after `settle` seconds) and compared.
 
         :raises: :class:`GPSDOParameterError`, :class:`GPSDODeviceError`
-        :returns: The settings that differ after the change, empty if none.
+        :returns: Differences for settings the device can report. The LBE-1420
+                  cannot confirm the enable state of output 1. An empty result
+                  also occurs when verification is disabled.
         """
 
         for output, f in ( ( 1, f1 ), ( 2, f2 ) ):
@@ -907,17 +909,42 @@ def command_status(args):
 def command_modify(args):
     f1 = parse_frequency(args.f1, 'f1') if args.f1 is not None else None
     f2 = parse_frequency(args.f2, 'f2') if args.f2 is not None else None
+    changes = {
+        'out1': args.out1, 'out2': args.out2, 'f1': f1, 'f2': f2,
+        'pll': args.pll, 'pps': args.pps, 'out1low': args.out1low, 'out2low': args.out2low,
+    }
+    requested = { k for k, v in changes.items() if v is not None }
     with GPSDODevice.open(serial = args.serial, device = args.device) as d:
-        diff = d.modify(out1 = args.out1, out2 = args.out2, f1 = f1, f2 = f2, save = args.save,
-                        pll = args.pll, pps = args.pps, out1low = args.out1low, out2low = args.out2low,
-                        verify = args.verify)
+        diff = d.modify(**changes, save = args.save, verify = args.verify)
+        unverifiable = ['out1'] if d.spec['outputs'] == 1 and 'out1' in requested else []
         if args.json:
-            _emit_json(dict(d.asdict(), verified = args.verify and not diff,
-                            mismatch = { k: { 'expected': a, 'device': b } for k, ( a, b ) in diff.items() }))
+            result = d.asdict()
+
+    # Report a mismatch once, preserving both the device status and the error.
+    if diff:
+        error = "Read back differs: " + ", ".join(
+            f"{k} expected {a}, device has {b}" for k, ( a, b ) in diff.items())
+    if args.json:
         if diff:
-            raise GPSDODeviceError("Read back differs: %s" %
-                ", ".join("%s expected %s, device has %s" % ( k, a, b ) for k, ( a, b ) in diff.items()))
-    return 0
+            verification = "mismatch"
+            result['error'] = error
+        elif not args.verify or not requested:
+            verification = "skipped"
+        elif unverifiable:
+            verification = "partial" if requested.difference(unverifiable) else "unavailable"
+        else:
+            verification = "verified"
+        result.update(ok = not diff, verified = verification == "verified",
+                      verification = verification, unverifiable = unverifiable,
+                      mismatch = { k: { 'expected': a, 'device': b } for k, ( a, b ) in diff.items() })
+        _emit_json(result)
+    else:
+        if unverifiable:
+            sys.stderr.write("Warning: the LBE-1420 cannot report whether output 1 is enabled. "
+                             "Check the output independently.\n")
+        if diff:
+            raise GPSDODeviceError(error)
+    return 1 if diff else 0
 
 
 def command_identify(args):
@@ -1001,24 +1028,31 @@ def parser_add_config(p):
     c.add_argument('--f2', metavar = 'HZ', help = "Output 2 frequency in Hz (LBE-1421/1423)")
     c.add_argument('--save', action = 'store_true',
                    help = "Save the frequencies to flash memory (default: temporary until power off)")
-    c.add_argument('--pll', dest = 'pll', action = 'store_const', const = True, help = "Set PLL mode")
-    c.add_argument('--fll', dest = 'pll', action = 'store_const', const = False, help = "Set FLL mode")
-    c.add_argument('--enable1', '--out1-enable', dest = 'out1', action = 'store_const', const = True, help = "Enable output 1")
-    c.add_argument('--disable1', '--out1-disable', dest = 'out1', action = 'store_const', const = False, help = "Disable output 1")
-    c.add_argument('--pps-enable', dest = 'pps', action = 'store_const', const = True, help = "Enable PPS signal on output 1 (LBE-1421/1423)")
-    c.add_argument('--pps-disable', dest = 'pps', action = 'store_const', const = False, help = "Disable PPS signal on output 1 (LBE-1421/1423)")
-    c.add_argument('--level1-low', dest = 'out1low', action = 'store_const', const = True, help = "Output 1 drive low level")
-    c.add_argument('--level1-normal', dest = 'out1low', action = 'store_const', const = False, help = "Output 1 drive normal level")
-    c.add_argument('--enable2', '--out2-enable', dest = 'out2', action = 'store_const', const = True, help = "Enable output 2")
-    c.add_argument('--disable2', '--out2-disable', dest = 'out2', action = 'store_const', const = False, help = "Disable output 2")
-    c.add_argument('--level2-low', dest = 'out2low', action = 'store_const', const = True, help = "Output 2 drive low level")
-    c.add_argument('--level2-normal', dest = 'out2low', action = 'store_const', const = False, help = "Output 2 drive normal level")
+    mode = c.add_mutually_exclusive_group()
+    mode.add_argument('--pll', dest = 'pll', action = 'store_const', const = True, help = "Set PLL mode")
+    mode.add_argument('--fll', dest = 'pll', action = 'store_const', const = False, help = "Set FLL mode")
+    output1 = c.add_mutually_exclusive_group()
+    output1.add_argument('--enable1', '--out1-enable', dest = 'out1', action = 'store_const', const = True, help = "Enable output 1")
+    output1.add_argument('--disable1', '--out1-disable', dest = 'out1', action = 'store_const', const = False, help = "Disable output 1")
+    pps = c.add_mutually_exclusive_group()
+    pps.add_argument('--pps-enable', dest = 'pps', action = 'store_const', const = True, help = "Enable PPS signal on output 1 (LBE-1421/1423)")
+    pps.add_argument('--pps-disable', dest = 'pps', action = 'store_const', const = False, help = "Disable PPS signal on output 1 (LBE-1421/1423)")
+    level1 = c.add_mutually_exclusive_group()
+    level1.add_argument('--level1-low', dest = 'out1low', action = 'store_const', const = True, help = "Output 1 drive low level")
+    level1.add_argument('--level1-normal', dest = 'out1low', action = 'store_const', const = False, help = "Output 1 drive normal level")
+    output2 = c.add_mutually_exclusive_group()
+    output2.add_argument('--enable2', '--out2-enable', dest = 'out2', action = 'store_const', const = True, help = "Enable output 2")
+    output2.add_argument('--disable2', '--out2-disable', dest = 'out2', action = 'store_const', const = False, help = "Disable output 2")
+    level2 = c.add_mutually_exclusive_group()
+    level2.add_argument('--level2-low', dest = 'out2low', action = 'store_const', const = True, help = "Output 2 drive low level")
+    level2.add_argument('--level2-normal', dest = 'out2low', action = 'store_const', const = False, help = "Output 2 drive normal level")
     c.add_argument('--no-verify', dest = 'verify', action = 'store_false', default = True,
                    help = "Don't read the status back after the change")
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
+        exit_on_error = False,
         description = "Configuration utility for Leo Bodnar LBE-1420, LBE-1421 and LBE-1423 GPS clocks.")
     parser.add_argument('--version', action = 'version', version = "%(prog)s " + __version__)
     sub = parser.add_subparsers()
@@ -1039,7 +1073,7 @@ def build_parser():
     parser_add_json(p)
     p.set_defaults(func = command_detail)
 
-    p = sub.add_parser('modify', aliases = [ 'm' ], help = "Change configuration of a single device")
+    p = sub.add_parser('modify', aliases = [ 'm' ], exit_on_error = False, help = "Change configuration of a single device")
     parser_add_device(p)
     parser_add_config(p)
     parser_add_json(p)
@@ -1064,7 +1098,17 @@ parser = build_parser()
 
 
 def main(argv = None):
-    args = parser.parse_args(argv)
+    if argv is None:
+        argv = sys.argv[1:]
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError as e:
+        # Parsing can fail before argparse reaches a trailing --json.
+        if '--json' in argv or '-j' in argv:
+            _emit_json({ 'ok': False, 'error': str(e) })
+        else:
+            sys.stderr.write(f"Parameter error: {e}\n")
+        return 2
     if 'func' not in args:
         parser.print_help()
         return 0

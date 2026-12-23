@@ -226,6 +226,88 @@ def test_receiver_extension_is_model_and_length_specific(fake, monkeypatch, pid)
     assert not dev.sent
 
 
+@pytest.mark.parametrize("flags", [
+    ("--disable1", "--out1-enable"),
+    ("--out1-enable", "--disable1"),
+    ("--enable2", "--out2-disable"),
+    ("--out2-disable", "--out2-enable"),
+    ("--enable1", "--disable1"),
+    ("--pll", "--fll"),
+    ("--pps-enable", "--pps-disable"),
+    ("--level1-low", "--level1-normal"),
+    ("--level2-normal", "--level2-low"),
+])
+def test_opposing_flags_rejected_before_hid_access(monkeypatch, capsys, flags):
+    monkeypatch.setattr(lbe142x, "_hid", lambda: pytest.fail("unexpected HID access"))
+    rc, out, err = run(capsys, "modify", "--f1", "12000000", *flags, "--json")
+    result = json.loads(out)
+    assert rc == 2 and not err and not result["ok"]
+    assert all(flag in result["error"] for flag in flags)
+    rc, out, err = run(capsys, "m", *flags)
+    assert rc == 2 and not out and all(flag in err for flag in flags)
+
+
+def test_repeated_alias_and_independent_switches(fake, capsys):
+    dev = Fake142x(0x2444)
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--disable1", "--out1-disable", "--enable2", "-j")
+    result = json.loads(out)
+    assert rc == 0 and not err and result["ok"]
+    assert result["verified"] and result["verification"] == "verified"
+    assert result["unverifiable"] == [] and result["mismatch"] == {}
+    assert len(dev.sent) == 1 and not dev.out1 and dev.out2
+
+
+@pytest.mark.parametrize("flags, state, unknown", [
+    (["--disable1"], "unavailable", ["out1"]),
+    (["--out1-enable", "--level1-normal"], "partial", ["out1"]),
+    (["--out1-disable", "--f1", "12000000"], "partial", ["out1"]),
+    (["--disable1", "--no-verify"], "skipped", ["out1"]),
+    (["--f1", "12000000", "--no-verify"], "skipped", []),
+    (["--f1", "12000000"], "verified", []),
+    ([], "skipped", []),
+])
+def test_1420_verification_scope(fake, capsys, flags, state, unknown):
+    dev = Fake142x(0x2443)
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--json", *flags)
+    result = json.loads(out)
+    assert rc == 0 and not err and result["ok"]
+    assert result["outputs"][0]["enabled"] is None
+    assert result["verified"] is (state == "verified")
+    assert result["verification"] == state
+    assert result["unverifiable"] == unknown and result["mismatch"] == {}
+
+
+def test_1420_output_change_warns_in_text_mode(fake, capsys):
+    dev = Fake142x(0x2443)
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--out1-disable")
+    assert rc == 0 and not out and "LBE-1420" in err and "cannot report" in err
+    assert len(dev.sent) == 1
+    rc, out, err = run(capsys, "modify", "--f1", "12000000")
+    assert rc == 0 and not out and not err
+
+
+@pytest.mark.parametrize("pid", [0x2443, 0x2444, 0x226f])
+def test_json_mismatch_is_one_result_with_readback(fake, capsys, pid):
+    dev = Fake142x(pid)
+    dev.ignore = True
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--out1-disable", "--f1", "12000000", "--json")
+    result = json.loads(out)
+    assert rc == 1 and not err and not result["ok"] and not result["verified"]
+    assert result["verification"] == "mismatch" and "Read back differs" in result["error"]
+    assert result["outputs"][0]["frequency"] == dev.f1
+    assert result["mismatch"]["f1"] == {"expected": 12000000, "device": 10000000}
+    if pid == 0x2443:
+        assert result["unverifiable"] == ["out1"] and "out1" not in result["mismatch"]
+    else:
+        assert result["unverifiable"] == []
+        assert result["mismatch"]["out1"] == {"expected": False, "device": True}
+    assert len(dev.sent) == 2
+
+
 def test_verify_mismatch(fake, capsys):
     dev = Fake142x(0x2444)
     dev.ignore = True
