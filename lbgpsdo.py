@@ -153,6 +153,10 @@ class GPSDOIdentityError(GPSDODeviceError):
     """The open handle cannot be matched to one clock."""
 
 
+class GPSDOSettingsChanged(GPSDODeviceError):
+    """The device configuration differs from the reviewed baseline."""
+
+
 def _usable_serial(serial):
     return (isinstance(serial, str) and bool(serial.strip("0")) and len(serial) <= 40 and
             serial.isascii() and serial.isprintable() and not any(c in serial for c in " /\\"))
@@ -1916,7 +1920,7 @@ class GPSDODevice(GPSDO):
         return result
 
 
-    def write(self, overwrite = False, ignore_freq_limits = False):
+    def write(self, overwrite = False, ignore_freq_limits = False, *, expected = None):
         """
         Write configuration to the device.
 
@@ -1938,6 +1942,9 @@ class GPSDODevice(GPSDO):
         :param ignore_freq_limits: Ignore frequency limits defined in the datasheet.
         :type ignore_freq_limits: bool
 
+        :param expected: Optional complete configuration from `read_config()`
+                         to check before sending any commands, even with `overwrite`.
+        :raises: :class:`GPSDOSettingsChanged`: Settings changed since review
         :raises: :class:`GPSDOConfigurationException`: Invalid configuration
         """
 
@@ -1948,10 +1955,15 @@ class GPSDODevice(GPSDO):
         if errflag:
             raise GPSDOConfigurationException({ a: v for a, v in errdict.items() if v is not None })
 
-        # Get current settings from device.
-        if not overwrite:
+        # Compare the reviewed baseline against the same read used to choose
+        # commands. A concurrent edit must not become an unrequested change.
+        if not overwrite or expected is not None:
             configdict = self.read(update = False)
+            if expected is not None and expected != { k: configdict[k] for k in CONFIG_KEYS }:
+                raise GPSDOSettingsChanged("The clock's settings changed since review. "
+                                           "Nothing was written. Review the change again.")
 
+        if not overwrite:
             update_config = \
                 self.fin    != configdict['fin']    or \
                 self.n3     != configdict['n3']     or \
@@ -2038,23 +2050,20 @@ class GPSDODevice(GPSDO):
         self._send(buf)
 
 
-    def backup_meta(self):
-        """
-        Device details stored with a backup, including its target identity.
-        """
+    def backup_meta(self, config = None):
+        """Bind a backup to this clock and check the settings actually saved."""
 
         _verify_identity(self, _hid())
-        freq = self.freqplan()[0]
-        return \
-        {
+        if config is None:
+            config = { k: getattr(self, k) for k in CONFIG_KEYS }
+        return {
             'serial':   self.serial,
             'usb_id':   "%04x:%04x" % ( self.vid, self.pid ),
             'model':    self.model,
             'firmware': self.firmware,
-            'fout1':    _fraction_json(freq['fout1']),
-            'fout2':    _fraction_json(freq['fout2']),
             'saved':    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             'tool':     "lbgpsdo " + __version__,
+            **backup_plan(config),
         }
 
 
@@ -2485,6 +2494,24 @@ def apply_preset(gpsdo, preset):
 
 
 CONFIG_KEYS = ( 'out1', 'out2', 'level', 'fin', 'n3', 'n2_hs', 'n2_ls', 'n1_hs', 'nc1_ls', 'nc2_ls', 'skew', 'bw' )
+
+
+def backup_plan(config):
+    """Assess normal restore limits on a copy, independent of the proposed edit."""
+
+    plan = GPSDO()
+    fields = {}
+    try:
+        plan.update(**config)
+        freq, errors, _ = plan.freqplan()
+        for key in ('fout1', 'fout2'):
+            fields[key] = _fraction_json(freq[key])
+    except GPSDOConfigurationException as e:
+        errors = e.args[0]
+    reasons = [ message for message in errors.values() if message ]
+    if reasons:
+        fields['restore_warning'] = "Standard restore will reject these settings. " + " ".join(reasons)
+    return fields
 
 
 def config_from_json(data):
@@ -3606,6 +3633,9 @@ def _store_config(d, path, ignore_freq_limits, binding = None):
         _emit_json(data)
     else:
         _write_json_atomic(path, data)
+    warning = data.get('meta', {}).get('restore_warning')
+    if warning:
+        sys.stderr.write("Backup warning: %s\n" % warning)
 
 
 def check_backup_target(meta, serial, usb_id, migrate = False):
@@ -4038,28 +4068,30 @@ def parser_add_config(p):
         type = int,
         help = "Bandwidth mode")
 
-    parser_config.add_argument(
+    output1 = parser_config.add_mutually_exclusive_group()
+    output1.add_argument(
         '--enable-out1',
         dest = 'out1',
         action = 'store_const',
         const = True,
         help = "Enable output 1")
 
-    parser_config.add_argument(
+    output1.add_argument(
         '--disable-out1',
         dest = 'out1',
         action = 'store_const',
         const = False,
         help = "Disable output 1")
 
-    parser_config.add_argument(
+    output2 = parser_config.add_mutually_exclusive_group()
+    output2.add_argument(
         '--enable-out2',
         dest = 'out2',
         action = 'store_const',
         const = True,
         help = "Enable output 2")
 
-    parser_config.add_argument(
+    output2.add_argument(
         '--disable-out2',
         dest = 'out2',
         action = 'store_const',
@@ -4136,6 +4168,9 @@ def parser_add_json(p):
 
 
 def parser_add_verify(p):
+    # Allow main() to report opposing flags in the requested output format.
+    p.exit_on_error = False
+    p = p.add_mutually_exclusive_group()
     p.add_argument(
         '--verify',
         dest = 'verify',
@@ -4156,6 +4191,7 @@ def parser_add_verify(p):
 
 def build_parser():
     parser = argparse.ArgumentParser(
+        exit_on_error = False,
         description = "Configuration utility for Leo Bodnar GPS Reference Clocks "
                       "(dual output LBE-1418 family and Mini).")
 
@@ -4534,7 +4570,16 @@ parser = build_parser()
 #
 
 def main(argv = None):
-    args = parser.parse_args(argv)
+    if argv is None:
+        argv = sys.argv[1:]
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError as e:
+        if '--json' in argv or '-j' in argv:
+            _emit_json({ 'ok': False, 'error': str(e) })
+        else:
+            sys.stderr.write(f"Parameter error: {e}\n")
+        return 2
     if 'func' not in args:
         parser.print_help()
         return 0

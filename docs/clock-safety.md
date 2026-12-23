@@ -37,7 +37,9 @@ device changes during a batch and a clock change during desktop review.
 On simulated Linux and Windows report layouts, the desktop changes
 output 2 and restores its automatic backup. A second test moves between
 the desktop and CLI to check drive, output enables, a saved preset,
-preview and exact restoration of the original settings.
+preview and exact restoration of the original settings. Tests for concurrent
+edits change the simulated drive during backup and check that the app sends
+zero commands for the pending frequency edit or restore.
 The separate `lbe142x` CLI refuses device access when `LBGPSDO_SIMULATE`
 is set. The automated LBE-142x tests use an in-memory USB fixture.
 A simulator cannot validate USB driver behaviour, physical signal level
@@ -67,7 +69,8 @@ backend. Keep serial numbers, raw USB data and backups private.
 - [ ] **Local backup** — **File → Back up settings to a file** saves the
   expected model and serial. Close the app, then inspect the plan with
   `lbgpsdo restore --pretend -s SERIAL -i FILE`. Compare identity separately.
-  Previewing a plan does not establish target compatibility.
+  Previewing a plan does not establish target compatibility. Check for
+  `meta.restore_warning` before relying on the file for recovery.
 - [ ] **Numbered Windows reports** — On each available LBE-1420, 1421 or 1423,
   run `lbe142x list`, then `lbe142x status -s SERIAL --check` and
   `lbe142x detail -s SERIAL --json`. Record report errors and compare supported

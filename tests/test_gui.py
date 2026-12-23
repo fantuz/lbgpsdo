@@ -302,11 +302,14 @@ def test_output_only_keeps_existing_oscillator(high_oscillator, backups, monkeyp
     wanted.update(edit)
     target, changes, freq = gui.plan_change(before['config'], fout, wanted)
     assert not gui.changes_pll(changes) and freq == before['freq']
-    warning = gui.review_warning(changes, freq)
+    warning = gui.review_warning(changes, freq, before['config'])
+    assert 'Standard restore will reject' in warning and 'editor' in warning
     assert "6.100 GHz" in warning and "unchanged" in warning
     path = s.write(before['config'], target)
     assert [c[1] for c in dev.commands] == commands
-    assert gui.load_settings_file(path)[0] == before['config']
+    data, meta = gui.load_settings_file(path)
+    assert data == before['config']
+    assert '6.100 GHz' in meta['restore_warning']
     after = s.snapshot()
     assert after['config'] == dict(before['config'], **edit)
     assert after['errors'] == before['errors']
@@ -331,10 +334,43 @@ def test_frequency_edit_from_high_oscillator_needs_valid_new_plan(high_oscillato
     target, changes, freq = gui.plan_change(current, (10000000, 10000000),
                                             dict(out1=True, out2=True, level=3, f1=10000000, f2=25000000))
     assert GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX
-    assert gui.review_warning(changes, freq) == gui.PLL_WARNING
-    s.write(current, target)
+    warning = gui.review_warning(changes, freq, current)
+    assert gui.PLL_WARNING in warning and 'reference only' in warning and '6.100 GHz' in warning
+    path = s.write(current, target)
+    assert 'restore_warning' in gui.load_settings_file(path)[1]
     assert [c[1] for c in dev.commands] == [4]
     assert not s.snapshot()['errors']
+
+
+def test_manual_backup_reports_restore_limits(high_oscillator, tmp_path):
+    s, dev = high_oscillator
+    path = tmp_path / "manual.json"
+    value = s.save_backup(path, report=True)
+    data, meta = gui.load_settings_file(path)
+    assert value == (path, meta['restore_warning'])
+    app = object.__new__(gui.App)
+    messages = []
+    app.log = lambda text: None
+    app.show_info = lambda title, text: messages.append((title, text))
+    app._on_backup(True, value)
+    assert messages == [("Backup saved for reference only", meta['restore_warning'])]
+    assert "6.100 GHz" in messages[0][1]
+    with pytest.raises(GPSDOConfigurationException, match="fosc"):
+        gui.plan_config(s.snapshot()['config'], data)
+    assert not dev.commands
+
+
+def test_valid_settings_get_no_restore_warning(sim, tmp_path):
+    h = sim()
+    s = session(h)
+    try:
+        current = s.snapshot()['config']
+        new, changes, freq = gui.plan_config(current, dict(current, bw=8))
+        assert gui.review_warning(changes, freq, current) == gui.PLL_WARNING
+        path = tmp_path / "valid.json"
+        assert s.save_backup(path, report=True) == (path, None)
+    finally:
+        s.close()
 
 
 def test_output_only_does_not_hide_other_errors(high_oscillator):
@@ -361,6 +397,57 @@ def test_stale_controls_after_backup_send_nothing(high_oscillator, backups, monk
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("operation", ["frequency", "restore"])
+def test_stale_pll_change_after_backup_sends_nothing(sim, backups, tmp_path, monkeypatch, platform, operation):
+    monkeypatch.setattr(sys, "platform", platform)
+    h = sim()
+    dev = h.clocks[0]
+    s = session(h)
+    try:
+        if operation == "restore":
+            path = s.save_backup(tmp_path / "original.json")
+            dev.state[20] = 8  # The backup now has a different PLL bandwidth.
+        snap = s.snapshot()
+        current = snap['config']
+        if operation == "restore":
+            data, _ = gui.load_settings_file(path)
+            target, changes, _ = gui.plan_config(current, gui.config_with(current, data))
+        else:
+            fout = snap['freq']['fout1'], snap['freq']['fout2']
+            target, changes, _ = gui.plan_change(current, fout, dict(
+                out1=True, out2=True, f1=fout[0], f2=27000000, level=current['level']))
+        assert gui.changes_pll(changes) and target['level'] == current['level']
+
+        original = gui.write_backup
+
+        def change_during_backup(*args, **kwargs):
+            path = original(*args, **kwargs)
+            dev.state[1] = 1  # An unrelated drive change after the user's review.
+            return path
+
+        monkeypatch.setattr(gui, "write_backup", change_during_backup)
+        with pytest.raises(gui.WriteCheckError, match="changed"):
+            s.write(current, target)
+        assert not dev.commands
+        assert s.snapshot()['config'] == dict(current, level=1)
+    finally:
+        s.close()
+
+
+def test_forced_write_still_checks_reviewed_settings(sim):
+    h = sim()
+    s = session(h)
+    try:
+        current = s.device.read_config()
+        h.clocks[0].state[20] = 8
+        with pytest.raises(lbgpsdo.GPSDOSettingsChanged):
+            s.device.write(overwrite=True, expected=current)
+        assert not h.clocks[0].commands
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_write_backs_up_writes_and_reads_back(sim, backups, platform, monkeypatch):
     monkeypatch.setattr(sys, "platform", platform)
     h = sim()
@@ -383,6 +470,7 @@ def test_write_backs_up_writes_and_reads_back(sim, backups, platform, monkeypatc
     with open(path) as f:
         saved = json.load(f)
     assert lbgpsdo.config_from_json(saved) == snap['config']
+    assert 'restore_warning' not in saved['meta']
     assert saved['meta']['serial'] == "SIM00001"
     assert saved['meta']['fout2'] == { 'value': 25000000.0, 'exact': "25000000/1" }
     assert os.path.dirname(path) == str(backups)
@@ -629,7 +717,7 @@ def test_backup_dialog_cannot_cross_a_session_switch(sim, monkeypatch, tmp_path)
         for replacement in (None, new, old):
             app.session = old
             app.backup_to_file()
-        assert calls == [ ( 'backup', old.save_backup, str(tmp_path / "settings.json") ) ]
+        assert calls == [ ( 'backup', old.save_backup, str(tmp_path / "settings.json"), True ) ]
         h.clocks[0].serial = "OTHER"
         with pytest.raises(lbgpsdo.GPSDOIdentityError):
             old.save_backup(str(tmp_path / "settings.json"))

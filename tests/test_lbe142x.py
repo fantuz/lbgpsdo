@@ -161,6 +161,153 @@ def test_enable_flags_swapped(fake, capsys):
     assert rc == 0 and dev.sent[0][1] == 0x02 and dev.out1 and not dev.out2
 
 
+@pytest.mark.parametrize("output", [1, 2])
+@pytest.mark.parametrize("action", ["enable", "disable"])
+def test_upstream_output_aliases_send_the_same_command(fake, capsys, output, action):
+    reports = []
+    for option in ["--%s%d" % (action, output), "--out%d-%s" % (output, action)]:
+        dev = Fake142x(0x2444)
+        dev.out1 = dev.out2 = action == "disable"
+        fake(dev)
+        rc, _, err = run(capsys, "modify", option)
+        assert rc == 0, err
+        assert len(dev.sent) == 1 and dev.sent[0][0] == 0x01
+        reports.append(dev.sent[0])
+    assert reports[0] == reports[1]
+
+
+def test_output_alias_respects_1420_preflight(fake, capsys):
+    dev = Fake142x(0x2443)
+    fake(dev)
+    rc, out, _ = run(capsys, "modify", "--f1", "12000000", "--out2-enable")
+    assert rc == 2 and "only one output" in out
+    assert not dev.sent
+
+
+def test_1421_receiver_status_is_passive(fake, monkeypatch, capsys):
+    dev = Fake142x(0x2444)
+    fake(dev)
+    report = bytearray(dev.get_feature_report(0x4b, 60))
+    report[21:23] = bytes([0x4f, 0x02])
+    monkeypatch.setattr(dev, "get_feature_report", lambda *_: bytes(report))
+    rc, text, _ = run(capsys, "detail")
+    assert rc == 0 and "GPS, SBAS, Galileo, BeiDou, GLONASS (0x4f)" in text
+    assert "stationary (0x02)" in text
+    rc, out, _ = run(capsys, "status", "--json", "--check")
+    assert rc == 0
+    assert json.loads(out)[0]['receiver'] == {
+        'gnss_mask': 0x4f, 'systems': ["GPS", "SBAS", "Galileo", "BeiDou", "GLONASS"],
+        'dynamic_code': 2, 'dynamic_model': "stationary",
+    }
+    report[21:23] = bytes([0x88, 0x04])
+    rc, out, _ = run(capsys, "detail", "--json")
+    assert rc == 0
+    assert json.loads(out)[0]['receiver'] == {
+        'gnss_mask': 0x88, 'systems': ["BeiDou"], 'dynamic_code': 4, 'dynamic_model': None,
+    }
+    assert not dev.sent
+
+
+@pytest.mark.parametrize("pid", [0x2443, 0x2444, 0x226f])
+def test_receiver_extension_is_model_and_length_specific(fake, monkeypatch, pid):
+    dev = Fake142x(pid)
+    fake(dev)
+    report = dev.get_feature_report(0x4b, 60)
+    data = report[:21] + bytes([0x01, 0x00])
+    monkeypatch.setattr(dev, "get_feature_report", lambda *_: data)
+    with lbe142x.GPSDODevice.open() as clock:
+        if pid == 0x2444:
+            assert clock.asdict()['receiver']['dynamic_model'] == "portable"
+        else:
+            assert 'receiver' not in clock.asdict()
+        for data in (data[:22], data[:21], report):
+            assert 'receiver' not in clock.read()
+            assert "GNSS systems" not in clock.infotext()
+    assert not dev.sent
+
+
+@pytest.mark.parametrize("flags", [
+    ("--disable1", "--out1-enable"),
+    ("--out1-enable", "--disable1"),
+    ("--enable2", "--out2-disable"),
+    ("--out2-disable", "--out2-enable"),
+    ("--enable1", "--disable1"),
+    ("--pll", "--fll"),
+    ("--pps-enable", "--pps-disable"),
+    ("--level1-low", "--level1-normal"),
+    ("--level2-normal", "--level2-low"),
+])
+def test_opposing_flags_rejected_before_hid_access(monkeypatch, capsys, flags):
+    monkeypatch.setattr(lbe142x, "_hid", lambda: pytest.fail("unexpected HID access"))
+    rc, out, err = run(capsys, "modify", "--f1", "12000000", *flags, "--json")
+    result = json.loads(out)
+    assert rc == 2 and not err and not result["ok"]
+    assert all(flag in result["error"] for flag in flags)
+    rc, out, err = run(capsys, "m", *flags)
+    assert rc == 2 and not out and all(flag in err for flag in flags)
+
+
+def test_repeated_alias_and_independent_switches(fake, capsys):
+    dev = Fake142x(0x2444)
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--disable1", "--out1-disable", "--enable2", "-j")
+    result = json.loads(out)
+    assert rc == 0 and not err and result["ok"]
+    assert result["verified"] and result["verification"] == "verified"
+    assert result["unverifiable"] == [] and result["mismatch"] == {}
+    assert len(dev.sent) == 1 and not dev.out1 and dev.out2
+
+
+@pytest.mark.parametrize("flags, state, unknown", [
+    (["--disable1"], "unavailable", ["out1"]),
+    (["--out1-enable", "--level1-normal"], "partial", ["out1"]),
+    (["--out1-disable", "--f1", "12000000"], "partial", ["out1"]),
+    (["--disable1", "--no-verify"], "skipped", ["out1"]),
+    (["--f1", "12000000", "--no-verify"], "skipped", []),
+    (["--f1", "12000000"], "verified", []),
+    ([], "skipped", []),
+])
+def test_1420_verification_scope(fake, capsys, flags, state, unknown):
+    dev = Fake142x(0x2443)
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--json", *flags)
+    result = json.loads(out)
+    assert rc == 0 and not err and result["ok"]
+    assert result["outputs"][0]["enabled"] is None
+    assert result["verified"] is (state == "verified")
+    assert result["verification"] == state
+    assert result["unverifiable"] == unknown and result["mismatch"] == {}
+
+
+def test_1420_output_change_warns_in_text_mode(fake, capsys):
+    dev = Fake142x(0x2443)
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--out1-disable")
+    assert rc == 0 and not out and "LBE-1420" in err and "cannot report" in err
+    assert len(dev.sent) == 1
+    rc, out, err = run(capsys, "modify", "--f1", "12000000")
+    assert rc == 0 and not out and not err
+
+
+@pytest.mark.parametrize("pid", [0x2443, 0x2444, 0x226f])
+def test_json_mismatch_is_one_result_with_readback(fake, capsys, pid):
+    dev = Fake142x(pid)
+    dev.ignore = True
+    fake(dev)
+    rc, out, err = run(capsys, "modify", "--out1-disable", "--f1", "12000000", "--json")
+    result = json.loads(out)
+    assert rc == 1 and not err and not result["ok"] and not result["verified"]
+    assert result["verification"] == "mismatch" and "Read back differs" in result["error"]
+    assert result["outputs"][0]["frequency"] == dev.f1
+    assert result["mismatch"]["f1"] == {"expected": 12000000, "device": 10000000}
+    if pid == 0x2443:
+        assert result["unverifiable"] == ["out1"] and "out1" not in result["mismatch"]
+    else:
+        assert result["unverifiable"] == []
+        assert result["mismatch"]["out1"] == {"expected": False, "device": True}
+    assert len(dev.sent) == 2
+
+
 def test_verify_mismatch(fake, capsys):
     dev = Fake142x(0x2444)
     dev.ignore = True

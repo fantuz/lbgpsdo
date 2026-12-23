@@ -264,13 +264,18 @@ def changes_pll(changes):
     return any(k in PLL_KEYS for k, _, _ in changes)
 
 
-def review_warning(changes, freq):
+def review_warning(changes, freq, current = None):
     if changes_pll(changes):
+        warning = lbgpsdo.backup_plan(current).get('restore_warning') if current is not None else None
+        if warning:
+            return PLL_WARNING + "\n\nAutomatic backup for reference only. " + warning
         return PLL_WARNING
     if not GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX:
         return ("The clock's existing settings give an internal oscillator frequency of "
                 "%.3f GHz, outside the checked range of %.2f to %.2f GHz. "
-                "This edit leaves the PLL and output frequencies unchanged." %
+                "This edit leaves the PLL and output frequencies unchanged. "
+                "Standard restore will reject the automatic backup. To undo this edit, "
+                "set the previous switches or drive level in the editor." %
                 (freq['fosc'] / 1e9, GPSDO.LIMIT_FOSC_MIN / 1e9, GPSDO.LIMIT_FOSC_MAX / 1e9))
     return ""
 
@@ -393,34 +398,14 @@ def backup_dir():
     return os.path.join(base, "lbgpsdo", "backups")
 
 
-def write_backup(device, config, path = None, reason = None):
-    """
-    Store `config` read from `device` in the format of `lbgpsdo backup`,
-    so `lbgpsdo restore` and this window can load it. Without `path` a new
-    file named after the serial number and time is created in
-    `backup_dir()`.
+def write_backup(device, config, path = None, reason = None, *, report = False):
+    """Save the settings even when they can only serve as a reference.
 
-    :returns: Path of the file.
+    Return the path, or (path, restore warning) for the manual save dialog.
     """
 
-    lbgpsdo._verify_identity(device, lbgpsdo._hid())
     data = { k: config[k] for k in CONFIG_KEYS }
-    meta = \
-    {
-        'serial':   device.serial,
-        'usb_id':   "%04x:%04x" % ( device.vid, device.pid ),
-        'model':    device.model,
-        'firmware': device.firmware,
-    }
-    try:
-        g = GPSDO()
-        g.update(**data)
-        freq = g.freqplan()[0]
-        meta['fout1'] = lbgpsdo._fraction_json(freq['fout1'])
-        meta['fout2'] = lbgpsdo._fraction_json(freq['fout2'])
-    except GPSDOConfigurationException:
-        pass
-    meta['saved'] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    meta = device.backup_meta(data)
     meta['tool'] = "lbgpsdo-gui " + __version__
     if reason:
         meta['reason'] = reason
@@ -437,7 +422,7 @@ def write_backup(device, config, path = None, reason = None):
             path = "%s-%d.json" % ( stem, n )
             n += 1
     lbgpsdo._write_json_atomic(path, data)
-    return path
+    return (path, meta.get('restore_warning')) if report else path
 
 
 def load_settings_file(path):
@@ -550,7 +535,10 @@ class ClockSession(object):
         backup = write_backup(d, now, reason = reason)
         d.update(**new)
         if changes_pll(changes):
-            d.write()
+            try:
+                d.write(expected = now)
+            except lbgpsdo.GPSDOSettingsChanged as e:
+                raise WriteCheckError(str(e)) from e
         else:
             # A new read after the backup must never turn an output edit
             # into an upload of the previously reviewed PLL settings.
@@ -567,9 +555,9 @@ class ClockSession(object):
         return backup
 
 
-    def save_backup(self, path):
+    def save_backup(self, path, report = False):
         return write_backup(self.device, self.device.read_config(update = False), path = path,
-                            reason = "saved from the desktop app")
+                            reason = "saved from the desktop app", report = report)
 
 
     def identify(self, output):
@@ -1354,7 +1342,7 @@ class App(object):
             return
         single = self.session.identity['single']
         lines = describe_changes(changes, ( self.snapshot['freq'] or {} ), freq, single)
-        warning = review_warning(changes, freq)
+        warning = review_warning(changes, freq, base)
         if source:
             lines.insert(0, "From the %s:" % source)
         if not self.confirm(lines, warning):
@@ -1405,14 +1393,18 @@ class App(object):
         path = filedialog.asksaveasfilename(parent = self.root, title = "Back up settings", initialfile = name,
                                             defaultextension = ".json", filetypes = [ ( "Settings", "*.json" ) ])
         if path and session is self.session:
-            self.submit('backup', session.save_backup, path)
+            self.submit('backup', session.save_backup, path, True)
 
 
     def _on_backup(self, ok, value):
-        if ok:
-            self.log("Saved the settings to %s" % value)
-        else:
+        if not ok:
             self.show_error("Backup failed", error_text(value))
+            return
+        path, warning = value
+        self.log("Saved the settings to %s" % path)
+        if warning:
+            self.log(warning)
+            self.show_info("Backup saved for reference only", warning)
 
 
     def restore_from_file(self):

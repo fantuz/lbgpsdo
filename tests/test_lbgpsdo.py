@@ -469,6 +469,28 @@ def test_backup_restore_roundtrip(fake, nosleep, tmp_path, capsys):
     assert dev.state[13] == 23
 
 
+@pytest.mark.parametrize("pair", [
+    ("--disable-out1", "--enable-out1"), ("--enable-out2", "--disable-out2"),
+    ("--verify", "--no-verify"), ("--no-verify", "--verify"),
+])
+def test_conflicting_modify_arguments_stop_before_hid(pair, monkeypatch, capsys):
+    monkeypatch.setattr(lbgpsdo, "_hid", lambda: pytest.fail("unexpected HID access"))
+    rc, out, err = run(capsys, "modify", *pair, "--json")
+    result = json.loads(out)
+    assert rc == 2 and not err and not result['ok']
+    assert all(flag in result['error'] for flag in pair)
+
+
+def test_backup_outside_limits_preserves_json_and_warns(fake, nosleep, capsys):
+    dev = FakeHidDevice(dict(README_CONFIG, fin=97600, n3=1, n2_ls=6250, n1_hs=5,
+                             nc1_ls=122, nc2_ls=122))
+    fake((0x2210, dev))
+    rc, out, err = run(capsys, "backup", "-o", "-", "--ignore-freq-limits")
+    assert rc == 0 and not dev.sent
+    warning = json.loads(out)['meta']['restore_warning']
+    assert "6.100 GHz" in warning and warning in err
+
+
 def test_backup_failure_keeps_old_file(fake, tmp_path, capsys):
     path = tmp_path / "b.json"
     path.write_text("old")
