@@ -112,6 +112,24 @@ write…*:
 5. The new settings are written and read back. A difference is reported
    together with the backup file.
 
+### When the existing oscillator setting is outside the checked range
+
+The internal oscillator frequency is calculated from the clock's divider
+settings. For example, a clock can report two 10 MHz outputs while its
+dividers imply 6.100 GHz internally. The app checks the oscillator against
+4.85–5.67 GHz. The GPS fix and PLL lock indicators are separate checks.
+
+If this is the only warning, you can review a change to the output switches
+or drive level while leaving both frequencies alone. The dialog shows the
+warning and the app sends only the requested control reports. It checks the
+clock again after saving the backup and stops if the settings have changed.
+The oscillator warning remains until the reported settings change.
+
+Frequency edits, presets and file restores still require a valid plan.
+An automatic backup records the existing settings even when their oscillator
+value would prevent restoring the file. To undo a switch or drive change
+with the same dividers, review the previous control settings in the editor.
+
 The drive level applies to both outputs. The window shows the peak to peak
 voltage measured into 50 Ω on one LBE-1418 at 10 MHz. Terminate cables with
 50 Ω: an open cable swings much higher.
