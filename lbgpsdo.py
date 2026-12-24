@@ -30,7 +30,7 @@ import time
 from lbgpsdo_hid import _CythonHidapi, load_backend
 
 
-__version__ = "0.4.8"
+__version__ = "0.4.9"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily

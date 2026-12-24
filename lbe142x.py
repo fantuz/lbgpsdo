@@ -35,7 +35,7 @@ import time
 from lbgpsdo_hid import load_backend
 
 
-__version__ = "0.4.8"
+__version__ = "0.4.9"
 
 
 hid = None
