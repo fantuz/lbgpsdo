@@ -47,6 +47,16 @@ safe, and how to try it with a simulated clock (*Clock > Simulated clock*).
 See [clock identity and read-back checks](docs/clock-safety.md) before
 changing a real reference.
 
+Browser monitor
+---------------
+
+Try the [read-only clock monitor](web/README.md) with a simulated dual
+output or Mini clock. The demos include firmware 1.17 with a 6.100 GHz
+oscillator warning and firmware 1.05 with an unlocked PLL. In a desktop
+browser with WebHID you can also choose a classic clock to view status,
+calculated output frequencies and the last minute of lock history.
+Hardware support is experimental.
+
 Installation
 ------------
 
