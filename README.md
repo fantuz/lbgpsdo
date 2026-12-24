@@ -143,8 +143,37 @@ The firmware version is the USB release number read as binary coded decimal,
 as `lsusb` shows it and the vendor numbers it: `bcdDevice` 0x0117 is
 firmware 1.17. Versions before 0.4.0 printed it as 1.23.
 
-If a device can't be opened because of missing permissions, every command
-says so and points to the udev rule.
+For local permission errors, check the udev rule above.
+`doctor` can include device identifiers and paths. For a smaller report
+to share, use the following commands.
+
+### Diagnostics for classic and Mini clocks
+
+```sh
+lbgpsdo report
+lbgpsdo report --json
+lbgpsdo inspect-backup save.json --json
+```
+
+`report` reads one status report and the clock settings without requesting
+receiver data or sending configuration commands. Select one clock with
+`--serial` or `--device` if needed. The report includes UTC, app version,
+OS, architecture, backend, model, firmware, PLL lock, the clock's GPS flag,
+loss count, report length, calculated oscillator frequency and any restore
+limit errors. It omits serial numbers, USB paths, raw reports, positions,
+output settings and backend error text. Review the result before sharing.
+Nothing is uploaded. A simulation is labelled explicitly.
+
+An exit code of 0 means both reads succeeded. Check the reported flags and
+warnings separately. A 6.100 GHz oscillator can produce a `fosc` warning
+even when the PLL is locked. A GPS flag alone cannot establish the
+receiver's fix. An access or read failure returns 1 and preserves any
+available fields.
+
+For a hardware-free example on Linux or macOS, run
+`LBGPSDO_SIMULATE=ublox7 lbgpsdo report --json`. To check a saved file
+without opening a clock on any platform, see
+[Inspect a clock backup offline](docs/inspect-backup.md).
 
 Usage
 -----
@@ -155,16 +184,18 @@ without specifying a subcommand to get a list of the available commands.
 ```
 $ ./lbgpsdo.py --help
 usage: lbgpsdo.py [-h] [--version]
-                  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,selftest,pll,p} ...
+                  {list,l,status,s,detail,d,report,inspect-backup,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,selftest,pll,p} ...
 
 Configuration utility for Leo Bodnar GPS Reference Clocks (dual output
 LBE-1418 family and Mini).
 
 positional arguments:
-  {list,l,status,s,detail,d,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,selftest,pll,p}
+  {list,l,status,s,detail,d,report,inspect-backup,modify,m,backup,b,restore,r,identify,i,analyze,a,compute,c,preset,gps,g,monitor,M,doctor,selftest,pll,p}
     list (l)            List devices
     status (s)          Show lock status of a device
     detail (d)          Show details of a device
+    report              Read a diagnostic summary without identifiers or receiver queries
+    inspect-backup      Check a settings backup offline without accessing a clock
     modify (m)          Change configuration of a single device
     backup (b)          Save configuration of a device
     restore (r)         Restore configuration of a device

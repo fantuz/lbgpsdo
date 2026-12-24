@@ -211,6 +211,10 @@ class GPSDONotFound(GPSDODeviceError, ValueError):
     """
 
 
+class GPSDOAmbiguous(GPSDONotFound):
+    """More than one device matches a filter."""
+
+
 
 class GPSDOTimeout(GPSDODeviceError):
     """
@@ -394,7 +398,7 @@ class GPSDO(object):
 
     _FREQ_CHECKS = \
     [
-        ( 'f3',    "Phase detector frequency", LIMIT_F3_MIN,   LIMIT_F3_MAX,   "must be in the range of 2 kHz to 2 MHz"       ),
+        ( 'f3',    "Phase detector frequency", LIMIT_F3_MIN,   LIMIT_F3_MAX,   "must be in the range of 10 kHz to 2 MHz"      ),
         ( 'fosc',  "Oscillator frequency",     LIMIT_FOSC_MIN, LIMIT_FOSC_MAX, "must be in the range of 4.85 GHz to 5.67 GHz" ),
         ( 'fout1', "Output 1 frequency",       LIMIT_FOUT_MIN, LIMIT_FOUT_MAX, "must be in the range of 450 Hz to 808 MHz"    ),
         ( 'fout2', "Output 2 frequency",       LIMIT_FOUT_MIN, LIMIT_FOUT_MAX, "must be in the range of 450 Hz to 808 MHz"    ),
@@ -1635,7 +1639,7 @@ class GPSDODevice(GPSDO):
         if len(ds) == 0:
             raise GPSDONotFound("No GPSDO device found")
         elif len(ds) > 1:
-            raise GPSDONotFound("More than one GPSDO device found. Please specify device path or serial number.")
+            raise GPSDOAmbiguous("More than one GPSDO device found. Please specify device path or serial number.")
 
         return cls(ds[0])
 
@@ -2542,6 +2546,107 @@ def config_from_json(data):
     if errdict:
         raise GPSDOConfigurationException(errdict)
     return result
+
+
+def _backup_binding(meta):
+    """Describe identity constraints without disclosing the identifiers."""
+
+    if not isinstance(meta, dict):
+        return "invalid"
+    if 'serial' in meta and not _usable_serial(meta['serial']):
+        return "invalid"
+    if 'usb_id' in meta:
+        if meta['usb_id'] not in [ "%04x:%04x" % ids for ids in USBIDS ]:
+            return "invalid"
+        return "model+serial" if 'serial' in meta else "model"
+    return "serial" if 'serial' in meta else "unbound"
+
+
+def _inspection_result(status="invalid", **errors):
+    return dict(ok=False, status=status, target_checked=False, binding="unknown",
+                legacy=False, missing=[], errors=errors)
+
+
+def inspect_backup(data):
+    """Check saved fields in isolation, never filling gaps from a clock."""
+
+    if isinstance(data, dict) and 'f1' in data:
+        return _inspection_result(file="Frequency presets cannot be inspected as settings backups.")
+    if not isinstance(data, dict) or not any(k in data for k in CONFIG_KEYS):
+        return _inspection_result(file="Expected a JSON object containing clock settings.")
+
+    result = _inspection_result()
+    result['legacy'] = 'meta' not in data
+    result['binding'] = _backup_binding(data.get('meta', {}))
+    if result['binding'] == "invalid":
+        result['errors']['binding'] = "Invalid identity fields or unsupported USB model."
+    result['missing'] = [ k for k in CONFIG_KEYS if k not in data ]
+    try:
+        plan = GPSDO()
+        config = config_from_json(data)
+        plan.update(**config)
+        # Remove constructor defaults. freqplan can still check a subset,
+        # such as the oscillator when only output settings are missing.
+        for key in result['missing']:
+            setattr(plan, key, None)
+        freq, errors, _ = plan.freqplan()
+        for key, error in errors.items():
+            if error and (key in config or freq.get(key) is not None):
+                result['errors'][key] = error
+        if not result['missing']:
+            result['frequencies_hz'] = { k: _fraction_json(freq[k]) for k in ('fosc', 'fout1', 'fout2') }
+    except GPSDOConfigurationException as e:
+        result['errors'].update(e.args[0])
+    if not result['errors']:
+        result['status'] = "partial" if result['missing'] else "complete"
+        result['ok'] = not result['missing']
+    return result
+
+
+def _unique_backup_fields(pairs):
+    # Avoid accepting an ambiguous file by silently keeping the last value.
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError("Duplicate JSON field")
+        data[key] = value
+    return data
+
+
+def command_inspect_backup(args):
+    def reject_constant(value):
+        raise ValueError("Invalid JSON number")
+
+    options = dict(object_pairs_hook=_unique_backup_fields, parse_constant=reject_constant)
+    try:
+        if args.file == "-":
+            data = json.load(sys.stdin, **options)
+        else:
+            with open(args.file, encoding="utf-8") as f:
+                data = json.load(f, **options)
+    except OSError:
+        # Decoder and operating system errors may include file names or input.
+        result = _inspection_result("unreadable", file="Cannot read the backup.")
+    except (ValueError, RecursionError):
+        result = _inspection_result(file="Invalid or ambiguous JSON.")
+    else:
+        result = inspect_backup(data)
+
+    if args.json:
+        _emit_json(result)
+    else:
+        print("Settings %s | Binding %s%s" % (result['status'], result['binding'],
+                                              " (legacy file)" if result['legacy'] else ""))
+        if result['missing']:
+            print("Missing fields", ", ".join(result['missing']))
+        for name, message in result['errors'].items():
+            print(name, message)
+        for name, value in result.get('frequencies_hz', {}).items():
+            print(name, value['exact'].removesuffix("/1"), "Hz")
+        print("Offline check only. Target clock compatibility has not been checked.")
+    if result['status'] == "unreadable":
+        return 1
+    return 0 if result['ok'] else 2
 
 
 def _write_json_atomic(path, data):
@@ -3524,6 +3629,91 @@ def _write_device(d, args):
     return result
 
 
+def _report_fields(device, backend):
+    """Collect only allowlisted data. Never include backend messages or receiver payloads."""
+    import platform
+
+    simulated = type(backend).__name__ == "SimulatedHid"
+    if simulated:
+        driver = "simulator"
+    elif isinstance(backend, _CythonHidapi):
+        driver = "hidapi (hidraw)" if backend.module.__name__ == "hidraw" else "hidapi"
+    else:
+        driver = "hid"
+    result = {
+        'version': __version__,
+        'utc': time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        'os': platform.system(),
+        'architecture': platform.machine(),
+        'backend': driver,
+        'simulated': simulated,
+        'model': MODELS[device.pid],
+        'firmware': device.firmware,
+        'status': None,
+        'settings': None,
+        'errors': [],
+    }
+    try:
+        status = device.read_status()
+        result['status'] = {
+            'pll_lock': status['pll_lock'],
+            'clock_gps_flag': status['sat_lock'],
+            'loss_count': status['loss_count'],
+            'report_bytes': device.report_length,
+        }
+    except GPSDODeviceError:
+        result['errors'].append("Status read failed")
+    try:
+        config = device.read_config(update = False)
+        g = GPSDO()
+        g.update(**config)
+        plan = g.plan()
+        result['settings'] = {
+            'oscillator_hz': plan['freq']['fosc']['value'],
+            'restore_limit_errors': sorted(plan['errors']),
+        }
+    except GPSDOConfigurationException:
+        result['errors'].append("Invalid clock settings")
+    except GPSDODeviceError:
+        result['errors'].append("Settings read failed")
+    return result
+
+
+def command_report(args):
+    """Passive report for one classic or Mini clock. Do not poll the receiver."""
+    try:
+        with GPSDODevice.open(serial = args.serial, device = args.device) as device:
+            report = _report_fields(device, _hid())
+    except GPSDOAmbiguous:
+        report = { 'errors': ["Select one clock using --serial or --device"] }
+    except GPSDONotFound:
+        report = { 'errors': ["No matching classic or Mini clock found."] }
+    except Exception:
+        # Enumeration, open and close errors can contain serials, USB paths
+        # and local library paths. Keep them out of shareable reports.
+        report = { 'errors': ["Cannot access clock. Check the connection and HID permissions locally."] }
+    report['ok'] = not report['errors']
+    if args.json:
+        _emit_json(report)
+    else:
+        if 'model' in report:
+            source = "SIMULATION" if report['simulated'] else "USB"
+            print("[%(utc)s] lbgpsdo %(version)s | %(os)s %(architecture)s | %(backend)s" % report)
+            print("%s | %s | firmware %s" % (source, report['model'], report['firmware']))
+            if report['status']:
+                st = report['status']
+                print("PLL %s | clock GPS flag %s | losses %d | status report %d bytes" %
+                      ("locked" if st['pll_lock'] else "unlocked",
+                       "set" if st['clock_gps_flag'] else "clear", st['loss_count'], st['report_bytes']))
+            if report['settings']:
+                settings = report['settings']
+                print("Calculated oscillator %.3f GHz | restore limit errors %s" %
+                      (settings['oscillator_hz'] / 1e9, ", ".join(settings['restore_limit_errors']) or "none"))
+        for error in report['errors']:
+            print(error)
+    return 0 if report['ok'] else 1
+
+
 def command_list(args):
     devices = []
     for d in GPSDODevice.enumerate():
@@ -4237,6 +4427,27 @@ def build_parser():
     parser_add_json(parser_detail)
     parser_detail.set_defaults(func = command_detail)
 
+    # Subparsers may call error() directly even with exit_on_error=False.
+    # Route those failures through main without echoing the original tokens.
+    def private_error(message):
+        raise argparse.ArgumentError(None, "Invalid diagnostic arguments")
+
+    parser_report = subparsers.add_parser(
+        'report', help = "Read a diagnostic summary without identifiers or receiver queries")
+    parser_report.error = private_error
+    parser_add_device(parser_report)
+    parser_add_json(parser_report)
+    parser_report.set_defaults(func = command_report)
+
+
+    parser_inspect = subparsers.add_parser(
+        'inspect-backup',
+        help = "Check a settings backup offline without accessing a clock")
+    parser_inspect.error = private_error
+    parser_inspect.add_argument('file', metavar='FILE', help="JSON backup file, or - for standard input")
+    parser_add_json(parser_inspect)
+    parser_inspect.set_defaults(func = command_inspect_backup)
+
 
     parser_modify = subparsers.add_parser(
         'modify',
@@ -4572,13 +4783,21 @@ parser = build_parser()
 def main(argv = None):
     if argv is None:
         argv = sys.argv[1:]
+    diagnostic = bool(argv) and argv[0] in ('report', 'inspect-backup')
     try:
-        args = parser.parse_args(argv)
-    except argparse.ArgumentError as e:
-        if '--json' in argv or '-j' in argv:
-            _emit_json({ 'ok': False, 'error': str(e) })
+        if diagnostic:
+            args, unknown = parser.parse_known_args(argv)
+            if unknown:
+                raise argparse.ArgumentError(None, "Unexpected arguments")
         else:
-            sys.stderr.write(f"Parameter error: {e}\n")
+            args = parser.parse_args(argv)
+    except argparse.ArgumentError as e:
+        message = ("Invalid arguments. See lbgpsdo %s --help and quote paths with spaces." % argv[0]
+                   if diagnostic else str(e))
+        if '--json' in argv or '-j' in argv:
+            _emit_json({ 'ok': False, 'error': message })
+        else:
+            sys.stderr.write(f"Parameter error: {message}\n")
         return 2
     if 'func' not in args:
         parser.print_help()
