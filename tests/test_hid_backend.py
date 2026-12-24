@@ -138,3 +138,27 @@ def test_negative_transfer_without_error_method():
     handle = backend.load_backend().Device(path=b"test")
     with pytest.raises(OSError, match="transfer failed"):
         handle.read(2)
+
+
+@pytest.mark.parametrize("result", [2, 60, 0, None])
+def test_read_never_synthesizes_a_zero_filled_report(result):
+    fake = SimpleNamespace(open_path=lambda path: None, read=lambda size, timeout: result,
+                           get_feature_report=lambda report_id, size: result)
+    sys.modules["hid"].device = lambda: fake
+    handle = backend.load_backend().Device(path=b"test")
+    with pytest.raises(OSError, match="report data"):
+        handle.read(64)
+    with pytest.raises(OSError, match="report data"):
+        handle.get_feature_report(9, 60)
+
+
+def test_open_failure_closes_once_without_switching_backends(monkeypatch):
+    raw = binding("hidraw")
+    closed = []
+    def denied(path):
+        raise OSError("permission denied")
+    raw.device = lambda: SimpleNamespace(open_path=denied, close=lambda: closed.append(True))
+    monkeypatch.setitem(sys.modules, "hidraw", raw)
+    with pytest.raises(OSError, match="permission denied"):
+        backend.load_backend().Device(path=b"test")
+    assert closed == [True]

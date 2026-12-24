@@ -2,6 +2,7 @@
 """Shared physical HID backend. Importing this module never opens a clock."""
 
 import sys
+from contextlib import suppress
 
 
 def _installed(name):
@@ -75,7 +76,13 @@ class _CythonHidapiDevice:
 
     def __init__(self, module, path):
         self.device = module.device()
-        self.device.open_path(path)
+        try:
+            self._check(self.device.open_path(path))
+        except Exception:
+            # The caller never receives a handle to close on this path.
+            with suppress(OSError):
+                self.device.close()
+            raise
 
 
     def _check(self, result):
@@ -95,13 +102,21 @@ class _CythonHidapiDevice:
         return self._check(self.device.send_feature_report(data))
 
 
+    def _report(self, result):
+        data = self._check(result)
+        # bytes(n) would silently manufacture a report containing n zeroes.
+        if isinstance(data, int) or data is None:
+            raise OSError("Expected HID report data")
+        return bytes(data)
+
+
     def get_feature_report(self, report_id, size):
-        return bytes(self._check(self.device.get_feature_report(report_id, size)))
+        return self._report(self.device.get_feature_report(report_id, size))
 
 
     def read(self, size, timeout = None):
         # A timeout of 0 means "wait forever" for cython-hidapi.
-        return bytes(self._check(self.device.read(size, 0 if timeout is None else max(1, timeout))))
+        return self._report(self.device.read(size, 0 if timeout is None else max(1, timeout)))
 
 
     def close(self):
