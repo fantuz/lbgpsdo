@@ -29,7 +29,7 @@ from runpy import run_path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
-VERSION = run_path(str(ROOT / "lbgpsdo.py"))["__version__"]
+VERSION = run_path(str(ROOT / "packaging" / "release.py"))["VERSION"]
 SYSTEM = { "win32": "windows", "darwin": "macos" }.get(sys.platform, "linux")
 ARCH = { "amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64" }.get(platform.machine().lower(), platform.machine().lower())
 NAME = "lbgpsdo-%s-%s-%s" % ( VERSION, SYSTEM, ARCH )
@@ -206,6 +206,12 @@ the newer LBE-1420, LBE-1421 and LBE-1423.
 Try it without hardware: Clock > Simulated clock in the window, or set the
 environment variable LBGPSDO_SIMULATE=1 for the command line tool.
 
+Optional read-only browser monitor for classic clocks and the Mini:
+from this folder, with Python 3 installed, run
+  python -m http.server 8000 --bind 127.0.0.1 --directory web
+Open http://127.0.0.1:8000/ and choose a demo or use Connect USB in a
+WebHID browser. Close other clock tools first. Stop the server with Ctrl+C.
+
 Before every change the window saves the current settings in the backups
 folder (File > Open the backups folder) and reads the clock back afterwards.
 `lbgpsdo restore -i FILE` and File > Restore settings load those files.
@@ -238,6 +244,9 @@ def stage(gui, *clis):
         shutil.copy2(gui, folder / gui.name)
     for cli in clis:
         shutil.copy2(cli, folder / cli.name)
+    (folder / "web").mkdir()
+    for asset in ("index.html", "clock.mjs", "monitor.mjs", "monitor.css"):
+        shutil.copyfile(ROOT / "web" / asset, folder / "web" / asset)
     if SYSTEM == "linux":
         shutil.copyfile(ROOT / "99-lbgpsdo.rules", folder / "99-lbgpsdo.rules")
     ( folder / "README.txt" ).write_text(README.format(version = VERSION, system = SYSTEM, arch = ARCH, exe = EXE,
