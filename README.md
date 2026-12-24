@@ -118,7 +118,7 @@ Setup
 -----
 
 On an **SDR box** host, keep its `60-sdr-box.rules` for clock access.
-It uses `plugdev`. Newer SDR box rules mark the HID event with
+It uses `plugdev`. The rules of SDR box 0.21.0 or later mark the HID event with
 `.SDR_BOX_CLOCK`, so the companion rule skips that device. Older rule
 pairs can change the group to `usb`. Check `id`, the group, mode and ACL
 of the actual HID node. Preserve the read-only LBE-142x service policy

@@ -70,8 +70,16 @@ At startup the app can open a single clock with a unique, usable serial.
 With several clocks, select one. Reconnection follows the selected model
 and serial even if the USB path changes. If the identity disappears or
 becomes ambiguous, monitoring waits. Switching clocks requires a new
-selection and review. Clocks with missing, zero or duplicate serials
-are available for manual passive monitoring only.
+selection and review.
+
+A clock with a missing or all-zero serial has to be selected by hand and
+cannot be changed: edits, restore, Identify, Doctor and the self-test stay
+disabled. If it is the only connected clock of its model, the window can
+still read its GPS receiver, which changes no setting. An LBE-1418 on
+firmware 1.17 can report the serial `0000000000` after a restart and a GPS
+flag that says "unlocked" although the receiver has a fix. With several
+clocks of that model, or with duplicate serials, only status and settings
+are read.
 
 What the window shows
 ---------------------

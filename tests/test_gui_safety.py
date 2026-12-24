@@ -223,7 +223,87 @@ def test_untrusted_identity_pauses_until_explicit_selection(desktop, kind):
     settle(app)
     assert app.session and app.snapshot
     if kind != "model":
-        assert app.session.passive and not a.commands
+        assert app.session.passive
+    if kind == "duplicate":
+        assert not a.commands and app.receiver is None
+
+
+def select_without_serial(app, a, serial="0000000000"):
+    """The clock restarts without a usable serial and the user picks it."""
+    a.serial = serial
+    app._close_session()
+    app.scan()
+    settle(app)
+    assert app.session is None
+    app.device_box.current.return_value = 0
+    app._on_device_selected()
+    settle(app)
+
+
+@pytest.mark.parametrize("serial", [None, "", "0000000000"])
+def test_only_clock_without_serial_reads_its_receiver(desktop, serial):
+    app, (a, b) = desktop
+    app.auto_receiver.get.return_value = True
+    select_without_serial(app, a, serial)
+    # The clock's own flag says "unlocked" here. Only the receiver shows the fix.
+    assert not app.snapshot["status"]["sat_lock"] and app.receiver["fix_ok"]
+    level, _, note = app._set_banner.call_args.args
+    assert level == "good" and "Changes are disabled" in note
+    assert a.commands and all(command[1] == 8 for command in a.commands)
+    assert not b.opened
+
+
+def test_clock_without_serial_still_refuses_changes(desktop):
+    app, (a, _) = desktop
+    select_without_serial(app, a)
+    s = app.session
+    before = dict(s.device.read_config(update=False))
+    for command, args in [(s.write, (before, before)), (s.identify, (1,)), (s.selftest, ())]:
+        with pytest.raises(PermissionError, match="passive"):
+            command(*args)
+    app.identify(1)
+    app.selftest()
+    app.restore_file("bad.json")
+    app.review()
+    assert not app.pending and not a.commands
+    assert s.device.read_config(update=False) == before
+
+
+@pytest.mark.parametrize("serial", ["0000000000", "SIM00002"])
+def test_second_clock_of_the_model_keeps_receiver_unread(desktop, serial):
+    app, (a, b) = desktop
+    b.connected, b.serial = True, serial
+    app.auto_receiver.get.return_value = True
+    select_without_serial(app, a)
+    assert app.session and app.snapshot and app.receiver is None
+    app.read_receiver()
+    assert not app.pending and not a.commands and not b.commands
+
+
+@pytest.mark.parametrize("change", ["second clock", "other path", "new serial"])
+def test_changed_bus_stops_receiver_query_without_serial(desktop, change):
+    app, (a, b) = desktop
+    select_without_serial(app, a)
+    if change == "second clock":
+        b.connected = True
+    elif change == "other path":
+        a.connected, b.connected, b.serial = False, True, a.serial
+    else:
+        a.serial = "SIM00001"
+    with pytest.raises(lbgpsdo.GPSDOIdentityError, match="only clock"):
+        app.session.read_receiver(duration=0.5)
+    assert not a.commands and not b.commands
+
+
+def test_passive_window_never_asks_clock_without_serial(desktop):
+    app, (a, _) = desktop
+    app.passive = True
+    app.auto_receiver.get.return_value = True
+    select_without_serial(app, a)
+    app.read_receiver()
+    with pytest.raises(PermissionError, match="passive"):
+        app.session.read_receiver()
+    assert not app.pending and not a.commands and app.receiver is None
 
 
 def test_late_jobs_cannot_change_the_selected_clock(desktop):

@@ -80,7 +80,7 @@ backend. Keep serial numbers, raw USB data and backups private.
 
 Replace `SERIAL` and `FILE` locally. Use one reader at a time. For passive
 checks use `list`, `status` and `detail` without receiver options, or
-`lbgpsdo-gui --passive` on a build that lists this option in `--help`.
+`lbgpsdo-gui --passive` (version 0.4.8 or later).
 Check the passive title before proceeding. The default desktop can
 automatically query compatible receivers. If a report appears
 shifted, record the driver and error. Do not guess at a new offset.
