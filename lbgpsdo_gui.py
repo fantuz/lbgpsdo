@@ -1213,7 +1213,7 @@ class App(object):
         if self.session and not self.busy():
             self.refresh()
             if self.auto_receiver.get() and 'receiver' not in self.pending and self._receiver_can_answer() and \
-               ( self.receiver_attempt_at is None or time.monotonic() - self.receiver_attempt_at >= RECEIVER_EVERY_S ):
+               ( self.receiver_attempt_at is None or time.monotonic() >= self.receiver_attempt_at + RECEIVER_EVERY_S ):
                 self.read_receiver()
         elif not self.session and self.reconnect_at and time.monotonic() > self.reconnect_at:
             self.reconnect_at = None
@@ -1304,9 +1304,10 @@ class App(object):
         if not self.snapshot:
             return
         if self.receiver_at is not None and self._receiver_can_answer():
-            age = time.monotonic() - self.receiver_at
+            now = time.monotonic()
+            age = now - self.receiver_at
             self.receiver_age.configure(text = f"last answer {int(age)} s ago")
-            if age >= RECEIVER_MAX_AGE_S and self.receiver and self.receiver['answered']:
+            if now >= self.receiver_at + RECEIVER_MAX_AGE_S and self.receiver and self.receiver['answered']:
                 self.receiver = None
                 self._show_receiver_rows([ ( "Receiver", "last answer expired" ) ])
         evidence = { 'receiver_data': False } if self.session.passive else self.receiver
@@ -1359,7 +1360,7 @@ class App(object):
         self.receiver = value['view']
         # The receiver poll itself can report a more recent PLL unlock.
         if (self.snapshot and value.get('status') and
-                time.monotonic() - value['sampled_at'] < RECEIVER_MAX_AGE_S):
+                time.monotonic() < value['sampled_at'] + RECEIVER_MAX_AGE_S):
             self.snapshot['status'] = value['status']
             self._display_status(value['status'])
         self._show_receiver_rows(self.receiver['rows'])

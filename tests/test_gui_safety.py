@@ -306,7 +306,8 @@ def test_delayed_receiver_reply_and_manual_expiry(desktop, monkeypatch):
     app, _ = desktop
     assert not app.auto_receiver.get()
     reply = app.session.read_receiver(duration=0.5)
-    now = reply["sampled_at"]
+    # At this fractional uptime (start + 66) - start rounds below 66.
+    now = reply["sampled_at"] = 62.003
     monkeypatch.setattr(gui.time, "monotonic", lambda: now)
     app._on_receiver(True, reply)
     assert app._set_banner.call_args.args[0] == "good"
@@ -326,10 +327,13 @@ def test_delayed_receiver_reply_and_manual_expiry(desktop, monkeypatch):
 def test_failed_receiver_refresh_does_not_renew_last_success(desktop, monkeypatch, failure):
     app, _ = desktop
     reply = app.session.read_receiver(duration=0.5)
+    # Reproduce a fractional uptime where subtracting the retry epoch loses a tick.
+    reply["sampled_at"] = 0.005
+    now = reply["sampled_at"]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now)
     app._on_receiver(True, reply)
     success = app.receiver_at
     now = success + 32
-    monkeypatch.setattr(gui.time, "monotonic", lambda: now)
     no_reply = {"view": gui.receiver_view({"stats": {"ubx_reports": 1}}), "sampled_at": now}
     assert not no_reply["view"]["answered"]
     app.session.read_receiver = Mock(side_effect=failure, return_value=no_reply)
