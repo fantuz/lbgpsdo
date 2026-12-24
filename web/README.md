@@ -1,5 +1,16 @@
 # Clock monitor
 
+## From a desktop download
+
+Unpack the archive and open `clock-monitor.html` in a desktop browser.
+The single file contains the viewer, styles and demos. You can copy it
+to another computer and run it offline. USB access requires a supported
+browser and explicit device selection. If your browser restricts WebHID
+on local files or your archive only includes the `web` folder, use the
+localhost option below.
+
+## From a source checkout or the web folder
+
 From the repository root, start a local server with Python 3.
 
 ```sh
@@ -9,11 +20,11 @@ python -m http.server 8000 --bind 127.0.0.1 --directory web
 Open [the viewer](http://127.0.0.1:8000/) and choose a demo. The first
 minute of demo history repeats a simulated reading. Switching demos
 needs no USB permission. Stop the server with Ctrl+C when finished.
-Opening the HTML directly from disk can block JavaScript modules.
+Use the local server for `web/index.html`, which imports separate modules.
 
 ## Connect a clock
 
-Use a desktop browser that supports WebHID on localhost or HTTPS.
+Use a desktop browser that supports WebHID, such as Chrome or Edge.
 Close other clock tools and select **Connect USB**. Pick a classic
 LBE-1418 family clock (`1dd2:2210`) or Mini (`1dd2:2211`). On Linux,
 check the [USB permissions](../README.md#installation). The browser

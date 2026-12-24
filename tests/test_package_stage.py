@@ -22,9 +22,17 @@ stage.__globals__.update(DIST=Path(sys.argv[1]), SYSTEM="windows")
 fake = Path(sys.argv[1]) / "fake.exe"
 fake.write_bytes(b"fixture")
 folder = stage(fake)
-assert "http://127.0.0.1:8000/" in (folder / "README.txt").read_text(encoding="utf-8")
+readme = (folder / "README.txt").read_text(encoding="utf-8")
+assert "http://127.0.0.1:8000/" in readme and "clock-monitor.html" in readme
+assert (folder / "clock-monitor.html").read_bytes() == build["offline_monitor"]().encode("utf-8")
 assets = {"index.html", "monitor.css", "clock.mjs", "monitor.mjs"}
 assert {p.name for p in (folder / "web").iterdir()} == assets
 for name in assets:
     assert (folder / "web" / name).read_bytes() == (Path("web") / name).read_bytes()
+stage.__globals__.update(SYSTEM="linux")
+linux = stage(fake)
+guide = (linux / "README.txt").read_text(encoding="utf-8")
+assert "SDR box" in guide and "plugdev" in guide and "standalone host" in guide
+assert "udevadm control --reload-rules" in guide and "udevadm trigger" not in guide
+assert (linux / "99-lbgpsdo.rules").read_bytes() == Path("99-lbgpsdo.rules").read_bytes()
 """, str(tmp_path)], cwd=root, check=True)

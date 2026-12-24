@@ -13,6 +13,8 @@ CI runs this script under xvfb-run.
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import platform
@@ -206,8 +208,11 @@ the newer LBE-1420, LBE-1421 and LBE-1423.
 Try it without hardware: Clock > Simulated clock in the window, or set the
 environment variable LBGPSDO_SIMULATE=1 for the command line tool.
 
-Optional read-only browser monitor for classic clocks and the Mini:
-from this folder, with Python 3 installed, run
+For the read-only browser monitor, open clock-monitor.html directly in
+a desktop browser. The demos work offline. To read a classic clock or
+Mini, close other clock tools and select Connect USB in Chrome or Edge.
+If your browser restricts USB access from a local file, use Python 3
+in this folder to serve the web directory on this computer only.
   python -m http.server 8000 --bind 127.0.0.1 --directory web
 Open http://127.0.0.1:8000/ and choose a demo or use Connect USB in a
 WebHID browser. Close other clock tools first. Stop the server with Ctrl+C.
@@ -225,11 +230,48 @@ START = {
                "unknown: choose More info > Run anyway. No driver is needed.",
     'macos':   "Move lbgpsdo.app to Applications. The app is not notarized: the first\n"
                "time, Control-click it, choose Open and confirm.",
-    'linux':   "Run ./lbgpsdo-gui. To use a clock without root, install the udev rule once:\n"
+    'linux':   "Run ./lbgpsdo-gui. On an SDR box, keep its plugdev rule. You do not need\n"
+               "to install the bundled rule. Leave live references connected.\n"
+               "On a standalone host with a configured usb group, install the rule once\n"
+               "during maintenance. It takes effect on future device events.\n"
                "  sudo cp 99-lbgpsdo.rules /etc/udev/rules.d/\n"
-               "  sudo udevadm control --reload-rules && sudo udevadm trigger\n"
+               "  sudo udevadm control --reload-rules\n"
                "Built on Ubuntu 22.04: needs glibc 2.35 or newer (Debian 12, Ubuntu 22.04).",
 }
+
+
+def offline_monitor():
+    """Bundle the two local modules and CSS for a file:// viewer without a server."""
+    web = ROOT / "web"
+    html = (web / "index.html").read_text(encoding="utf-8")
+    css = (web / "monitor.css").read_text(encoding="utf-8")
+    clock = (web / "clock.mjs").read_text(encoding="utf-8")
+    monitor = (web / "monitor.mjs").read_text(encoding="utf-8")
+    # Keep a single inline module so that exports stay scoped and no local
+    # file imports are needed. Fail if the entry point changes underneath us.
+    dependency = "import {connect, demo} from './clock.mjs'\n"
+    if not monitor.startswith(dependency):
+        raise ValueError("Unexpected monitor dependencies")
+    script = clock + "\n" + monitor.removeprefix(dependency)
+    if "</script" in script.lower() or "</style" in css.lower():
+        raise ValueError("Cannot embed a closing tag in the offline monitor")
+
+    def digest(source):
+        return base64.b64encode(hashlib.sha256(source.encode("utf-8")).digest()).decode("ascii")
+
+    # Permit exactly the two embedded resources. Keep the network, form,
+    # object and base URL restrictions of the hosted viewer.
+    replacements = {
+        "default-src 'self'": (f"default-src 'none'; script-src 'sha256-{digest(script)}'; "
+                               f"style-src 'sha256-{digest(css)}'"),
+        '<link rel="stylesheet" href="monitor.css">': f"<style>{css}</style>",
+        '<script type="module" src="monitor.mjs"></script>': f'<script type="module">{script}</script>',
+    }
+    for marker, value in replacements.items():
+        if html.count(marker) != 1:
+            raise ValueError(f"Unexpected monitor template at {marker}")
+        html = html.replace(marker, value)
+    return html
 
 
 def stage(gui, *clis):
@@ -247,6 +289,7 @@ def stage(gui, *clis):
     (folder / "web").mkdir()
     for asset in ("index.html", "clock.mjs", "monitor.mjs", "monitor.css"):
         shutil.copyfile(ROOT / "web" / asset, folder / "web" / asset)
+    (folder / "clock-monitor.html").write_text(offline_monitor(), encoding="utf-8", newline="\n")
     if SYSTEM == "linux":
         shutil.copyfile(ROOT / "99-lbgpsdo.rules", folder / "99-lbgpsdo.rules")
     ( folder / "README.txt" ).write_text(README.format(version = VERSION, system = SYSTEM, arch = ARCH, exe = EXE,

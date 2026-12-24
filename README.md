@@ -55,8 +55,10 @@ output or Mini clock. The demos include firmware 1.17 with a 6.100 GHz
 oscillator warning and firmware 1.05 with an unlocked PLL. In a desktop
 browser with WebHID you can also choose a classic clock to view status,
 calculated output frequencies and the last minute of lock history.
-Hardware support is experimental. Desktop archives include the `web`
-folder and local startup instructions in `README.txt` starting with v0.4.7.
+Hardware support is experimental. Open `clock-monitor.html` directly in
+desktop packages that include it. The demos work offline without Python.
+Starting with v0.4.7, the `web` folder and local startup instructions in
+`README.txt` also support browsers that require a localhost connection.
 For v0.4.6 or earlier, follow the [source checkout instructions](web/README.md)
 in the current `master` branch.
 
