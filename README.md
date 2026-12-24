@@ -55,8 +55,10 @@ output or Mini clock. The demos include firmware 1.17 with a 6.100 GHz
 oscillator warning and firmware 1.05 with an unlocked PLL. In a desktop
 browser with WebHID you can also choose a classic clock to view status,
 calculated output frequencies and the last minute of lock history.
-Hardware support is experimental. Each desktop download includes the
-`web` folder and local startup instructions in `README.txt`.
+Hardware support is experimental. Desktop archives include the `web`
+folder and local startup instructions in `README.txt` starting with v0.4.7.
+For v0.4.6 or earlier, follow the [source checkout instructions](web/README.md)
+in the current `master` branch.
 
 Installation
 ------------
@@ -152,6 +154,9 @@ For local permission errors, check the udev rule above.
 to share, use the following commands.
 
 ### Diagnostics for classic and Mini clocks
+
+The following commands are available in the current source and in desktop
+packages starting with v0.4.7.
 
 ```sh
 lbgpsdo report
