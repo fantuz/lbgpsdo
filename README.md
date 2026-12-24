@@ -97,6 +97,10 @@ $ pip install -r requirements.txt
 The desktop app (`lbgpsdo_gui.py`, `lbgpsdo-gui`) also needs tkinter, which
 Debian and Ubuntu ship as `python3-tk`.
 
+For status and configuration reads on a clock already serving radios, use
+`lbgpsdo-gui --passive`. It suppresses receiver queries and clock changes.
+See the [desktop guide](docs/desktop.md) for selection and reconnect rules.
+
 The classic `lbgpsdo` commands and desktop app can simulate a clock.
 Set the environment variable `LBGPSDO_SIMULATE` to `normal`,
 `ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix`,
@@ -113,12 +117,20 @@ SIM00001  sim:0: SAT unlocked  PLL locked    Loss: 1
 Setup
 -----
 
-To access the device you need access permission to the device file. Placing
-the file `99-lbgpsdo.rules` under `/etc/udev/rules.d` will ensure that your
-systems `usb` group has access to the device. The rule also tags the device
-with `uaccess`, so the user logged in at the local console gets access
-without any group membership. Reload the rules with
-`udevadm control --reload-rules && udevadm trigger`, or replug the device.
+On an **SDR box** host, keep its `60-sdr-box.rules` for clock access.
+It uses `plugdev`. Newer SDR box rules mark the HID event with
+`.SDR_BOX_CLOCK`, so the companion rule skips that device. Older rule
+pairs can change the group to `usb`. Check `id`, the group, mode and ACL
+of the actual HID node. Preserve the read-only LBE-142x service policy
+even if a companion HID library requires a read/write handle.
+
+On a **standalone Linux host**, `99-lbgpsdo.rules` in `/etc/udev/rules.d`
+grants the `usb` group access to supported clock HID nodes and the serial
+port of the LBE-1421 and 1423. The rule tags them with `uaccess`. Console
+access depends on local seat policy. Reload with
+`sudo udevadm control --reload-rules`. The rules take effect on the next
+device event. Schedule that during maintenance and leave an in-service
+reference connected.
 
 If you do not already have a `usb` system group, you must create one and add
 your username to the group

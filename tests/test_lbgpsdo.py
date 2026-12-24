@@ -714,6 +714,23 @@ def test_doctor_udev_rule_matches_vendor_attribute_only(fake, capsys, monkeypatc
     assert rule['detail'] == "found %s" % ( real / "60-clock.rules" )
 
 
+def test_companion_udev_policy(fake, capsys, monkeypatch, tmp_path):
+    from pathlib import Path
+    raw = (Path(__file__).resolve().parents[1] / "99-lbgpsdo.rules").read_text()
+    rules = [line for line in raw.splitlines() if line and not line.startswith("#")]
+    assert rules[0] == 'ENV{.SDR_BOX_CLOCK}=="1", GOTO="lbgpsdo_end"'
+    assert rules[-1] == 'LABEL="lbgpsdo_end"'
+    assert [line.split(', GROUP')[0] for line in rules if 'SUBSYSTEM=="tty"' in line] == [
+        'SUBSYSTEM=="tty", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444|226f"']
+    (tmp_path / "99-lbgpsdo.rules").write_text(raw)
+    (tmp_path / "60-sdr-box.rules").write_text('ATTRS{idVendor}=="1dd2", GROUP:="plugdev"')
+    monkeypatch.setattr(lbgpsdo, "UDEV_RULE_DIRS", [str(tmp_path)])
+    fake()
+    _, out, _ = run(capsys, "doctor", "--json")
+    rule = next(c for c in json.loads(out) if c['check'] == "udev rule")
+    assert "plugdev" in rule["detail"] and "99-lbgpsdo.rules" in rule["detail"]
+
+
 def test_doctor_marks_disabled_output(fake, capsys, monkeypatch):
     dev = FakeHidDevice()
     dev.state[0] = 0x01

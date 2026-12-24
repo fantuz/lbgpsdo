@@ -107,6 +107,16 @@ def test_conflict_surfaces_to_both_clis_and_doctor(installed):
     assert "fresh environment" in check["detail"]
 
 
+@pytest.mark.parametrize("scenario", ["", " ", "normal,", "typo"])
+def test_invalid_simulation_blocks_usb(monkeypatch, scenario):
+    monkeypatch.setenv("LBGPSDO_SIMULATE", scenario)
+    monkeypatch.setattr(lbgpsdo, "hid", None)
+    monkeypatch.setattr(lbgpsdo, "load_backend", lambda: pytest.fail("unexpected HID access"))
+    with pytest.raises(lbgpsdo.GPSDODeviceError, match="Invalid LBGPSDO_SIMULATE"):
+        lbgpsdo._hid()
+    assert lbgpsdo.hid is None
+
+
 def test_simulation_and_frozen_build_ignore_host_distributions(monkeypatch, installed):
     installed.update(["hid", "hidapi"])
     monkeypatch.setenv("LBGPSDO_SIMULATE", "normal")

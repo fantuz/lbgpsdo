@@ -42,11 +42,14 @@ def _hid():
     global hid
     if hid is None:
         import os
-        if os.environ.get("LBGPSDO_SIMULATE"):
+        if "LBGPSDO_SIMULATE" in os.environ:
             # Simulated clocks for trying and testing without hardware,
             # see lbgpsdo_sim.py.
             import lbgpsdo_sim
-            hid = lbgpsdo_sim.SimulatedHid.from_spec(os.environ["LBGPSDO_SIMULATE"])
+            try:
+                hid = lbgpsdo_sim.SimulatedHid.from_spec(os.environ["LBGPSDO_SIMULATE"])
+            except ValueError as exc:
+                raise GPSDODeviceError("Invalid LBGPSDO_SIMULATE. Choose a supported scenario.") from exc
             return hid
         try:
             hid = load_backend()
@@ -227,10 +230,9 @@ def _open_error_text(path, error):
 
     text = "Cannot open %s: %s." % ( path, error )
     if _access_denied(path):
-        text += (" You have no read/write permission on it. Install "
-                 "99-lbgpsdo.rules into /etc/udev/rules.d, reload udev and "
-                 "replug the device, or join the group that owns the device "
-                 "node. Run 'lbgpsdo doctor' for a full check.")
+        text += (" You have no read/write permission on it. Check the node's "
+                 "group and udev policy. SDR box uses plugdev. On a standalone "
+                 "host see 99-lbgpsdo.rules. Run 'lbgpsdo doctor' for a full check.")
     else:
         text += " Run 'lbgpsdo doctor' for a full check."
     return text
@@ -2964,10 +2966,13 @@ def doctor(receiver = False):
             except OSError:
                 pass
     if rules:
-        add("udev rule", "ok", "found " + ", ".join(rules))
+        detail = "found " + ", ".join(rules)
+        if "60-sdr-box.rules" in {os.path.basename(path) for path in rules}:
+            detail += ". SDR box uses plugdev. Check the effective HID group and mode before adding other rules."
+        add("udev rule", "ok", detail)
     elif sys.platform.startswith("linux"):
         add("udev rule", "warn", "no udev rule for vendor 1dd2 found; without it only root can open the device. "
-                                 "Copy 99-lbgpsdo.rules to /etc/udev/rules.d and run 'udevadm control --reload-rules && udevadm trigger'.")
+                                 "On a standalone host install 99-lbgpsdo.rules in /etc/udev/rules.d during maintenance.")
 
     try:
         devices = list(GPSDODevice.enumerate())
@@ -2991,7 +2996,7 @@ def doctor(receiver = False):
                 mode = oct(st.st_mode & 0o777)
             except (ImportError, KeyError, OSError):
                 group, mode = "?", "?"
-            add(name, "fail", "no read/write permission (owner group %s, mode %s). Join that group or install the udev rule, then log in again." % ( group, mode ))
+            add(name, "fail", "no read/write permission (owner group %s, mode %s). Check group membership and local HID policy." % ( group, mode ))
             continue
         try:
             with GPSDODevice(dinfo) as d:

@@ -9,11 +9,13 @@
 # NMEA stream, used by 'lbe142x.py monitor'. It belongs to the "dialout"
 # group on Debian and Ubuntu; the last rule also gives the "usb" group access.
 #
-# Members of the "usb" group get access. TAG+="uaccess" also gives the user
-# logged in at the console access without any group membership.
+# Keep the SDR box service's plugdev policy on the HID nodes it manages.
+# This flag is local to the event. The serial port is a separate device.
+ENV{.SDR_BOX_CLOCK}=="1", GOTO="lbgpsdo_end"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2210", GROUP="usb", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2211", GROUP="usb", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2443", GROUP="usb", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444", GROUP="usb", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="226f", GROUP="usb", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1dd2", GROUP="usb", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1dd2", ATTRS{idProduct}=="2444|226f", GROUP="usb", MODE="0660", TAG+="uaccess"
+LABEL="lbgpsdo_end"

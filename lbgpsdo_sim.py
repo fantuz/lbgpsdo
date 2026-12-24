@@ -70,6 +70,19 @@ PLL_RELOCK_S = 1.5
 REPORT_INTERVAL_S = 0.05
 
 
+def simulation_names(spec):
+    """Validate the whole list before building clocks or starting discovery."""
+    names = []
+    for part in spec.split(","):
+        name = part.strip().lower()
+        if name in ( "1", "yes", "true", "on" ):
+            name = "normal"
+        if name not in SCENARIOS:
+            raise ValueError("Unknown simulated clock %r, use one of %s" % ( name, ", ".join(SCENARIOS) ))
+        names.append(name)
+    return names
+
+
 def _default_config():
     config = dict(DEFAULT_CONFIG)
     config.update(lbgpsdo.GPSDO.solve(10000000, 25000000))
@@ -305,9 +318,7 @@ class SimulatedHid(object):
         Build from the value of `LBGPSDO_SIMULATE`, e.g. "1" or "ublox7,mini".
         """
 
-        names = [ s.strip().lower() for s in ( spec or "" ).split(",") if s.strip() ]
-        names = [ "normal" if s in ( "1", "yes", "true", "on" ) else s for s in names ] or [ "normal" ]
-        return cls(names)
+        return cls(simulation_names(spec))
 
 
     def enumerate(self, vid = 0, pid = 0):
