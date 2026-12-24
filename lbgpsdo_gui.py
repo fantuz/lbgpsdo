@@ -639,17 +639,30 @@ def error_text(e):
     return str(e) or e.__class__.__name__
 
 
+def simulation_spec(spec):
+    """Validate a GUI scenario before starting Tk or any USB worker."""
+    if spec is None:
+        spec = os.environ.get("LBGPSDO_SIMULATE")
+    if spec is not None:
+        from lbgpsdo_sim import SCENARIOS
+        for name in spec.split(","):
+            if name.strip().lower() not in SCENARIOS + ("1", "yes", "true", "on"):
+                raise ValueError("Choose a simulated clock: " + ", ".join(SCENARIOS))
+    return spec
+
+
 def use_simulation(spec):
     """
     Switch lbgpsdo between simulated clocks (spec like "ublox7") and real
     ones (spec None). Called from the worker thread.
     """
 
-    if spec:
+    if spec is not None:
         import lbgpsdo_sim
         lbgpsdo.hid = lbgpsdo_sim.SimulatedHid.from_spec(spec)
     else:
         lbgpsdo.hid = None
+    return spec
 
 
 def resource_path(*parts):
@@ -682,7 +695,9 @@ class App(object):
 
     def __init__(self, root, simulate = None):
         self.root = root
-        self.simulate = simulate
+        simulate = simulation_spec(simulate)
+        self.simulate = None
+        self.backend_ready = simulate is None
         self.results = queue.Queue()
         self.worker = Worker(self.results)
         self.worker.start()
@@ -711,12 +726,13 @@ class App(object):
 
         self._build()
         self.root.report_callback_exception = self._callback_error
-        if simulate:
+        if simulate is not None:
             self.submit('simulate', use_simulation, simulate)
+        else:
+            self.scan()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(50, self._drain)
         self.root.after(REFRESH_MS, self._tick)
-        self.scan()
 
 
     # Layout
@@ -890,7 +906,9 @@ class App(object):
 
     def _set_title(self):
         title = "lbgpsdo %s: Leo Bodnar GPS clock" % __version__
-        if self.simulate:
+        if not self.backend_ready:
+            title += " (disconnected)"
+        elif self.simulate:
             title += " (simulated)"
         self.root.title(title)
 
@@ -965,7 +983,7 @@ class App(object):
     # Device selection
 
     def scan(self):
-        if 'scan' in self.pending:
+        if not self.backend_ready or 'scan' in self.pending:
             return
         self.submit('scan', scan_devices)
 
@@ -1012,6 +1030,8 @@ class App(object):
 
 
     def open_device(self, dinfo):
+        if not self.backend_ready:
+            return
         old, self.session = self.session, None
         self.snapshot = None
         self.receiver = None
@@ -1064,14 +1084,39 @@ class App(object):
 
 
     def _toggle_simulation(self):
+        requested = self.simulate_var.get()
+        self.simulate_var.set(bool(self.simulate))
+        if self.busy():
+            self.log("Wait for the current operation to finish before switching clocks.")
+            return
+        if not requested and "LBGPSDO_SIMULATE" in os.environ:
+            self.log("Real clocks are disabled by LBGPSDO_SIMULATE. Restart without it to use USB.")
+            return
         self.searching = False
+        self.reconnect_at = None
         self.failures = 0
-        self.simulate = "normal" if self.simulate_var.get() else None
+        self.backend_ready = False
         self._set_title()
         self._close_session()
         self._clear_status()
-        self.submit('simulate', use_simulation, self.simulate)
-        self.log("Using %s" % ( "a simulated clock" if self.simulate else "real clocks" ))
+        self.devices = []
+        self.device_box.configure(values = [])
+        self.device_var.set("")
+        self.submit('simulate', use_simulation, "normal" if requested else None)
+
+
+    def _on_simulate(self, ok, value):
+        # Do not queue a scan alongside simulator setup. The worker continues
+        # after a failed job and discovery could otherwise reach real hardware.
+        if not ok:
+            self._set_banner("bad", "Clock setup failed. Discovery stopped.", error_text(value))
+            self.log("Clock setup failed: %s" % error_text(value))
+            return
+        self.simulate = value
+        self.backend_ready = True
+        self.simulate_var.set(bool(value))
+        self._set_title()
+        self.log("Using %s" % ( "a simulated clock" if value else "real clocks" ))
         self.scan()
 
 
@@ -1449,7 +1494,7 @@ class App(object):
 
 
     def doctor(self):
-        if self.busy():
+        if not self.backend_ready or self.busy():
             return
         old, self.session = self.session, None
         self._set_editor_state(False)
@@ -1685,7 +1730,6 @@ class SmokeTest(object):
         # asked, and the receiver controls say so.
         app._close_session()
         app.submit('simulate', use_simulation, "fw105")
-        app.scan()
         yield "opening a clock on firmware 1.05", lambda: app.session is not None and app.receiver is not None \
             and 'receiver' not in app.pending and not app.busy()
         self.check(app.receiver['receiver_data'] is False, "receiver view: %r" % app.receiver)
@@ -1769,7 +1813,14 @@ def _say(stream, text, report = None):
 
 
 def main(argv = None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.simulate = simulation_spec(args.simulate)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.require_hidapi and args.simulate is not None:
+        parser.error("--require-hidapi cannot be combined with a requested simulation")
 
     report = args.smoke_report
     if tk is None:
