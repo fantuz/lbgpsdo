@@ -35,7 +35,7 @@ import time
 from lbgpsdo_hid import load_backend
 
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 
 
 hid = None
@@ -1107,7 +1107,7 @@ def main(argv = None):
         return 0
     json_mode = getattr(args, 'json', False)
     try:
-        if os.environ.get("LBGPSDO_SIMULATE"):
+        if "LBGPSDO_SIMULATE" in os.environ:
             raise GPSDODeviceError("LBGPSDO_SIMULATE supports classic clocks only. No LBE-142x device was opened.")
         return args.func(args)
     except GPSDOParameterError as e:

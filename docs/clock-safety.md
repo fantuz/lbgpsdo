@@ -78,9 +78,11 @@ backend. Keep serial numbers, raw USB data and backups private.
 - [ ] **Baseline after the run** — The original settings and output enables are
   unchanged. Record any change in lock or loss count.
 
-Replace `SERIAL` and `FILE` locally. Use one reader at a time. The desktop
-can send receiver queries automatically. For passive checks use only
-`list`, `status` and `detail` without receiver options. If a report appears
+Replace `SERIAL` and `FILE` locally. Use one reader at a time. For passive
+checks use `list`, `status` and `detail` without receiver options, or
+`lbgpsdo-gui --passive` (version 0.4.8 or later).
+Check the passive title before proceeding. The default desktop can
+automatically query compatible receivers. If a report appears
 shifted, record the driver and error. Do not guess at a new offset.
 
 ### Deferred bench checks

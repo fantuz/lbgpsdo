@@ -39,14 +39,17 @@ The builds are not signed:
   cannot read the settings of a real clock on Windows; use 0.4.1 or newer.
 * **macOS**: unpack the zip and move `lbgpsdo.app` to Applications. The app is
   not notarized: the first time, Control-click it, choose *Open* and confirm.
-* **Linux**: unpack the archive and run `./lbgpsdo-gui`. To use the clock
-  without root, install the udev rule that comes with it once:
+* **Linux**: unpack the archive and run `./lbgpsdo-gui`. On an SDR box use
+  the existing `plugdev` policy. For a standalone host with a configured
+  `usb` group, install the udev rule once during maintenance.
 
   ```
   sudo cp 99-lbgpsdo.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules && sudo udevadm trigger
+  sudo udevadm control --reload-rules
   ```
 
+  Reloading applies to future device events. Leave live references connected.
+  See [Linux permissions](../README.md#setup) for details.
   The Linux builds are made on Ubuntu 22.04 and need glibc 2.35 or newer
   (Ubuntu 22.04, Debian 12 and later).
 
@@ -54,6 +57,29 @@ From source, the window needs Python 3.10 or newer with tkinter (Debian and
 Ubuntu: `sudo apt install python3-tk`) and a hidapi package as described in
 the README: `python3 lbgpsdo_gui.py`, or `lbgpsdo-gui` after
 `pip install`.
+
+Monitoring a live reference
+---------------------------
+
+Run `lbgpsdo-gui --passive` for a classic or Mini clock. This reads status
+and settings and permits a local backup. Receiver polling, Identify,
+Doctor, self-test, edits and restores are disabled. The title shows
+passive mode. Close the window before opening another reader.
+
+At startup the app can open a single clock with a unique, usable serial.
+With several clocks, select one. Reconnection follows the selected model
+and serial even if the USB path changes. If the identity disappears or
+becomes ambiguous, monitoring waits. Switching clocks requires a new
+selection and review.
+
+A clock with a missing or all-zero serial has to be selected by hand and
+cannot be changed: edits, restore, Identify, Doctor and the self-test stay
+disabled. If it is the only connected clock of its model, the window can
+still read its GPS receiver, which changes no setting. An LBE-1418 on
+firmware 1.17 can report the serial `0000000000` after a restart and a GPS
+flag that says "unlocked" although the receiver has a fix. With several
+clocks of that model, or with duplicate serials, only status and settings
+are read.
 
 What the window shows
 ---------------------
@@ -79,6 +105,12 @@ clock is opened, when you press *Read receiver now*, and once a minute while
 no setting. *Accuracy* is the receiver's own estimate of its time and
 frequency error (UBX NAV-CLOCK), shown while it has a fix. The window never
 shows or logs the position.
+
+Only a successful answer updates the receiver age. A failed refresh,
+a change of session or 66 seconds without a new answer removes the old
+fix from the verdict, including when automatic polling is off. The
+clock's own GPS flag and PLL state remain visible. A receiver fix cannot
+override an unlocked PLL. Verify output accuracy independently.
 
 A clock whose status reports have no room for receiver data (the LBE-1418
 with firmware 1.05) is never asked: the panel says the receiver cannot be
@@ -175,8 +207,8 @@ Other commands
   trip in a temporary file, PLL lock, receiver, antenna, fix, satellites and
   the receiver's accuracy. Every check goes to the log, and a dialog sums up
   failures and warnings. It writes nothing to the clock.
-* If the clock disappears (USB unplugged), the window says so and looks for it
-  again every few seconds. If the clock is still there but cannot be read, the
+* If a uniquely identified clock disappears, the window waits for it
+  to return. If the clock is still there but cannot be read, the
   banner says *Cannot read the clock*, and the window waits longer before each
   new try (3, 6, 12 seconds and so on, up to a minute) instead of reopening it
   every few seconds.
@@ -194,6 +226,12 @@ lbgpsdo-gui --simulate nofix      # receiver without fix
 lbgpsdo-gui --simulate fw105      # firmware 1.05: the receiver cannot be asked
 lbgpsdo-gui --simulate mini       # Mini, single output
 ```
+
+An explicit `--simulate` takes precedence over `LBGPSDO_SIMULATE`.
+With no argument it selects `normal`. The GUI rejects an empty or invalid
+scenario before discovery. If setup fails, scanning stops. While the
+environment variable is set, switching to physical USB requires restarting
+without that variable.
 
 The command line tool uses the simulation when the environment variable
 `LBGPSDO_SIMULATE` is set to one of these names (or a comma separated list of

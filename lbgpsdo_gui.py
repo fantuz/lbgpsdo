@@ -75,6 +75,8 @@ RECONNECT_MAX_S = 60
 # and how long the window listens for its answers.
 RECEIVER_EVERY_S = 60
 RECEIVER_LISTEN_S = 2.0
+# Allow the next poll and two GUI ticks, including when polling is manual.
+RECEIVER_MAX_AGE_S = RECEIVER_EVERY_S + RECEIVER_LISTEN_S + 2 * REFRESH_MS / 1000
 
 # How long "Identify" lets an output LED blink.
 IDENTIFY_S = 5
@@ -295,10 +297,10 @@ def receiver_view(result):
                 'rows': [ (label, text) ] }
     """
 
-    stats = result.get('stats') or {}
     summary = result.get('summary') or {}
     messages = result.get('messages') or {}
-    view = { 'answered': bool(stats.get('ubx_reports')), 'fix_ok': None,
+    # A fragment or a corrupt UBX report is not a decoded answer.
+    view = { 'answered': bool(messages), 'fix_ok': None,
              'receiver_data': result.get('receiver_data') is not False, 'rows': [] }
     if not view['receiver_data']:
         view['rows'] = [ ( "Receiver", NO_RECEIVER_DATA_ROW ) ]
@@ -354,6 +356,8 @@ NO_RECEIVER_DATA_ROW = ("cannot be asked: this clock's status reports have no ro
 
 FLAG_NOTE = ("The clock's own GPS flag says unlocked, but its receiver has a fix. Some clocks "
              "report this wrongly; the receiver and the PLL lock are the better guide. See the README.")
+
+SERIAL_NOTE = "Changes are disabled: the clock has no unique, usable USB serial."
 
 
 def verdict(status, receiver = None):
@@ -471,9 +475,15 @@ def config_with(current, data):
 class ClockSession(object):
     """
     An open clock. All methods block and are called from the worker thread.
+
+    A `passive` session sends no command to the clock. With `ask_receiver`
+    it may still query the GPS receiver, which changes no setting: this is
+    for a clock without a usable serial that is the only one of its model.
     """
 
-    def __init__(self, dinfo):
+    def __init__(self, dinfo, *, passive = False, ask_receiver = None):
+        self.passive = passive
+        self.ask_receiver = not passive if ask_receiver is None else ask_receiver
         self.device = GPSDODevice(dinfo)
         self.single_output = self.device.pid == PID_MINI
         d = self.device
@@ -510,9 +520,32 @@ class ClockSession(object):
         return result
 
 
+    def _require_active(self):
+        if self.passive:
+            raise PermissionError("Clock commands are disabled in passive mode.")
+
+
+    def _verify_only_clock(self):
+        """The check before a receiver query when no serial can identify the clock."""
+        d = self.device
+        clocks = [ c for c in scan_devices() if c['product_id'] == d.pid ]
+        if len(clocks) != 1 or clocks[0]['path'] != d.path.encode() or lbgpsdo._usable_serial(clocks[0].get('serial_number')):
+            raise lbgpsdo.GPSDOIdentityError("This is no longer the only clock of its model without a usable serial. "
+                                             "Select the clock again.")
+
+
     def read_receiver(self, duration = RECEIVER_LISTEN_S):
+        if not self.ask_receiver:
+            self._require_active()
+        if self.passive:
+            self._verify_only_clock()
+        else:
+            lbgpsdo._verify_identity(self.device, lbgpsdo._hid())
+        # A slow poll or a blocked GUI must not make an old fix look new.
+        sampled_at = time.monotonic()
         result = self.device.poll_gps_state(duration = duration)
-        return { 'view': receiver_view(result), 'status': result['status'] }
+        status = result['status'] if result['stats'].get('reports') else None
+        return { 'view': receiver_view(result), 'status': status, 'sampled_at': sampled_at }
 
 
     def write(self, expected, new, reason = "automatic backup before a change from the desktop app"):
@@ -525,6 +558,7 @@ class ClockSession(object):
         :returns: Path of the backup file.
         """
 
+        self._require_active()
         d = self.device
         lbgpsdo._verify_identity(d, lbgpsdo._hid())
         now = d.read_config(update = False)
@@ -561,7 +595,14 @@ class ClockSession(object):
 
 
     def identify(self, output):
+        self._require_active()
         self.device.identify(output)
+
+
+    def selftest(self):
+        self._require_active()
+        lbgpsdo._verify_identity(self.device, lbgpsdo._hid())
+        return lbgpsdo.selftest(self.device)
 
 
     def close(self):
@@ -604,6 +645,29 @@ def scan_devices():
     return [ dict(d) for d in GPSDODevice.enumerate() ]
 
 
+def clock_identity(dinfo, devices):
+    """Use the same serial requirements as the command guard. Never trust a path alone."""
+    serial = dinfo.get('serial_number')
+    if not lbgpsdo._usable_serial(serial):
+        return None
+    matches = [ d for d in devices if isinstance(d.get('serial_number'), str) and
+                d['serial_number'].casefold() == serial.casefold() ]
+    if len(matches) != 1:
+        return None
+    return ( dinfo['vendor_id'], dinfo['product_id'], serial )
+
+
+def only_clock_without_serial(dinfo, devices):
+    """
+    A clock without a usable serial can still be told apart when no other
+    clock of its model is connected. That is enough to ask its receiver,
+    never enough to change it.
+    """
+
+    return (not lbgpsdo._usable_serial(dinfo.get('serial_number')) and
+            [ d['product_id'] for d in devices ].count(dinfo['product_id']) == 1)
+
+
 def device_label(dinfo):
     return "%s  ·  %s  ·  %s" % ( dinfo.get('serial_number') or "no serial",
                                   lbgpsdo.MODELS.get(dinfo['product_id'], "unknown model"),
@@ -639,17 +703,28 @@ def error_text(e):
     return str(e) or e.__class__.__name__
 
 
+def simulation_spec(spec):
+    """Validate a GUI scenario before starting Tk or any USB worker."""
+    if spec is None:
+        spec = os.environ.get("LBGPSDO_SIMULATE")
+    if spec is not None:
+        from lbgpsdo_sim import simulation_names
+        simulation_names(spec)
+    return spec
+
+
 def use_simulation(spec):
     """
     Switch lbgpsdo between simulated clocks (spec like "ublox7") and real
     ones (spec None). Called from the worker thread.
     """
 
-    if spec:
+    if spec is not None:
         import lbgpsdo_sim
         lbgpsdo.hid = lbgpsdo_sim.SimulatedHid.from_spec(spec)
     else:
         lbgpsdo.hid = None
+    return spec
 
 
 def resource_path(*parts):
@@ -680,9 +755,12 @@ class App(object):
     through a queue that the Tk loop drains.
     """
 
-    def __init__(self, root, simulate = None):
+    def __init__(self, root, simulate = None, passive = False):
         self.root = root
-        self.simulate = simulate
+        self.passive = passive
+        simulate = simulation_spec(simulate)
+        self.simulate = None
+        self.backend_ready = simulate is None
         self.results = queue.Queue()
         self.worker = Worker(self.results)
         self.worker.start()
@@ -691,7 +769,11 @@ class App(object):
         self.snapshot = None
         self.receiver = None
         self.receiver_at = None
+        self.receiver_attempt_at = None
         self.pending = set()
+        self.cancelled = threading.Event()
+        self.target = None
+        self.selection = None
         self.editor_filled = False
         self.editor_dirty = False
         self._filling = False
@@ -702,8 +784,7 @@ class App(object):
         # Failed attempts in a row to read the clock, see reconnect_delay().
         self.failures = 0
         self.reconnect_s = RECONNECT_S
-        self._plan_source = None
-        self._plan_base = None
+        self._plan_session = self._plan_source = self._plan_base = None
         # Replaced by the smoke test.
         self.confirm = self._confirm_dialog
         self.show_error = lambda title, text: messagebox.showerror(title, text, parent = self.root)
@@ -711,12 +792,13 @@ class App(object):
 
         self._build()
         self.root.report_callback_exception = self._callback_error
-        if simulate:
+        if simulate is not None:
             self.submit('simulate', use_simulation, simulate)
+        else:
+            self.scan()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(50, self._drain)
         self.root.after(REFRESH_MS, self._tick)
-        self.scan()
 
 
     # Layout
@@ -790,13 +872,14 @@ class App(object):
         controls.grid(row = 1, column = 0, sticky = "ew", pady = ( 8, 0 ))
         self.receiver_button = ttk.Button(controls, text = "Read receiver now", command = self.read_receiver)
         self.receiver_button.grid(row = 0, column = 0)
-        self.auto_receiver = tk.BooleanVar(value = True)
+        self.auto_receiver = tk.BooleanVar(value = not self.passive)
         self.auto_receiver_check = ttk.Checkbutton(controls, text = "every minute", variable = self.auto_receiver)
         self.auto_receiver_check.grid(row = 0, column = 1, padx = 8)
         self.receiver_age = ttk.Label(controls, text = "")
         self.receiver_age.grid(row = 0, column = 2, sticky = "e")
         controls.columnconfigure(2, weight = 1)
-        self._show_receiver_rows([ ( "Receiver", "not read yet" ) ])
+        self._set_receiver_controls(False)
+        self._clear_status()
 
         editor = ttk.LabelFrame(main, text = "Change settings", padding = 8)
         editor.grid(row = 4, column = 0, sticky = "ew", pady = ( 8, 0 ))
@@ -861,7 +944,7 @@ class App(object):
     def _build_menu(self):
         r = self.root
         menubar = tk.Menu(r)
-        filemenu = tk.Menu(menubar, tearoff = False)
+        self.filemenu = filemenu = tk.Menu(menubar, tearoff = False)
         filemenu.add_command(label = "Back up settings to a file…", command = self.backup_to_file)
         filemenu.add_command(label = "Restore settings from a file…", command = self.restore_from_file)
         filemenu.add_command(label = "Open the backups folder", command = lambda: self._open_folder(backup_dir()))
@@ -869,7 +952,7 @@ class App(object):
         filemenu.add_command(label = "Quit", command = self.close)
         menubar.add_cascade(label = "File", menu = filemenu)
 
-        clockmenu = tk.Menu(menubar, tearoff = False)
+        self.clockmenu = clockmenu = tk.Menu(menubar, tearoff = False)
         clockmenu.add_command(label = "Rescan", command = self.scan)
         clockmenu.add_command(label = "Blink the LED of output 1", command = lambda: self.identify(GPSDO.OUTPUT1))
         clockmenu.add_command(label = "Blink the LED of output 2", command = lambda: self.identify(GPSDO.OUTPUT2))
@@ -890,8 +973,12 @@ class App(object):
 
     def _set_title(self):
         title = "lbgpsdo %s: Leo Bodnar GPS clock" % __version__
-        if self.simulate:
+        if not self.backend_ready:
+            title += " (disconnected)"
+        elif self.simulate:
             title += " (simulated)"
+        if self.passive:
+            title += " (passive)"
         self.root.title(title)
 
 
@@ -906,8 +993,15 @@ class App(object):
 
 
     def submit(self, kind, fn, *args, **kwargs):
+        # Jobs can outlive a rescan or a switch of clocks. Cancel queued
+        # requests and tag replies from jobs which were already running.
+        cancelled = self.cancelled
+        def job():
+            if not cancelled.is_set():
+                return fn(*args, **kwargs)
+
         self.pending.add(kind)
-        self.worker.submit(kind, fn, *args, **kwargs)
+        self.worker.submit(( cancelled, kind ), job)
 
 
     def busy(self):
@@ -920,6 +1014,7 @@ class App(object):
 
 
     def _set_editor_state(self, enabled):
+        enabled = enabled and self.session is not None and not self.session.passive
         state = "normal" if enabled else "disabled"
         for n in ( 1, 2 ):
             self.out_checks[n].configure(state = state)
@@ -965,67 +1060,92 @@ class App(object):
     # Device selection
 
     def scan(self):
-        if 'scan' in self.pending:
+        if not self.backend_ready or self.busy():
             return
         self.submit('scan', scan_devices)
 
 
     def _on_scan(self, ok, value):
+        self.devices = value if ok else []
+        self.device_box.configure(values = [ device_label(d) for d in self.devices ])
         if not ok:
-            self.devices = []
-            self.device_box.configure(values = [])
-            self.device_var.set("")
-            self._set_banner('bad', "Cannot look for clocks", error_text(value))
-            self.log("Cannot look for clocks: %s" % error_text(value))
-            return
-        self.devices = value
-        labels = [ device_label(d) for d in value ]
-        self.device_box.configure(values = labels)
-        if not value:
             self.device_var.set("")
             self._close_session()
-            if self.searching:
-                # Lost a clock: keep looking until it is back.
-                self.reconnect_at = time.monotonic() + 3
-                return
+            self._set_banner('bad', "Cannot look for clocks", error_text(value))
+            self.log("Cannot look for clocks: %s" % error_text(value))
+            if self.target:
+                self.searching = True
+                self.reconnect_at = time.monotonic() + self.reconnect_s
+            return
+
+        # First visit: only pick an unambiguous clock. After that, never
+        # substitute a different target, even if the OS reused its USB path.
+        if self.target:
+            for i, d in enumerate(value):
+                if d.get('serial_number') == self.target[2] and clock_identity(d, value) == self.target:
+                    self.device_box.current(i)
+                    self.selection = i
+                    if not self.session or self.session.identity['path'].encode() != d['path']:
+                        self.open_device(d)
+                    return
+        elif self.target is None and len(value) == 1 and clock_identity(value[0], value):
+            self.open_device(value[0])
+            return
+
+        self.device_var.set("")
+        self._close_session()
+        if self.target:
+            self.searching = True
+            self.reconnect_at = time.monotonic() + self.reconnect_s
+            self._set_banner('warn', f"Waiting for clock {self.target[2]}",
+                             "The selected model and serial are missing or ambiguous. Select a clock to switch.")
+        elif value:
+            self._set_banner('unknown', "Select a clock",
+                             "A clock without a unique, usable serial can be read, but not changed.")
+        else:
             self._set_banner('unknown', "No clock found",
-                             "Check the USB cable. On Linux, install the udev rule and run Clock > Check the setup. "
-                             "Clock > Simulated clock tries the window without hardware.")
-            self._clear_status()
-            return
-        current = self.session.identity['path'] if self.session else None
-        paths = [ d['path'].decode(errors = "replace") for d in value ]
-        if current in paths:
-            self.device_box.current(paths.index(current))
-            return
-        self.device_box.current(0)
-        self.open_device(value[0])
+                             "Check the USB cable and permissions. Clock > Simulated clock tries the window without hardware.")
 
 
     def _on_device_selected(self, _event = None):
         i = self.device_box.current()
-        if 0 <= i < len(self.devices):
-            path = self.devices[i]['path'].decode(errors = "replace")
-            if not self.session or self.session.identity['path'] != path:
-                self.failures = 0
-                self.open_device(self.devices[i])
+        if self.busy():
+            if self.selection is None:
+                self.device_var.set("")
+            else:
+                self.device_box.current(self.selection)
+            return
+        if 0 <= i < len(self.devices) and (not self.session or self.selection != i):
+            self.searching = False
+            self.failures = 0
+            self.open_device(self.devices[i])
 
 
     def open_device(self, dinfo):
-        old, self.session = self.session, None
-        self.snapshot = None
-        self.receiver = None
-        self.receiver_at = None
-        self._set_receiver_controls(True)
-        self.editor_filled = False
-        self.editor_dirty = False
-        self._set_editor_state(False)
+        if not self.backend_ready or self.busy():
+            return
+        self._close_session()
+        self.selection = self.devices.index(dinfo)
+        self.device_box.current(self.selection)
+        self.reconnect_at = None
+        # None means first startup. An empty tuple means explicitly selected
+        # but unidentifiable, so never reconnect automatically.
+        self.target = clock_identity(dinfo, self.devices) or ()
+        identifiable = bool(self.target)
+        passive = self.passive or not identifiable
+        ask_receiver = not self.passive and ( identifiable or only_clock_without_serial(dinfo, self.devices) )
         self._set_banner('unknown', "Opening %s" % ( dinfo.get('serial_number') or "the clock" ))
 
         def job():
-            if old is not None:
-                old.close()
-            return ClockSession(dinfo)
+            session = ClockSession(dinfo, passive = passive, ask_receiver = ask_receiver)
+            try:
+                # The clock may have changed between enumeration and open.
+                if identifiable:
+                    lbgpsdo._verify_identity(session.device, lbgpsdo._hid())
+                return session
+            except Exception:
+                session.close()
+                raise
 
         self.submit('open', job)
 
@@ -1041,6 +1161,9 @@ class App(object):
             self.log(error_text(value))
             return
         self.session = value
+        self._set_receiver_controls(True)
+        if not value.ask_receiver and not self.passive:
+            self._show_receiver_rows([ ( "Receiver", "Passive only. No unique, usable clock serial." ) ])
         self.searching = False
         ident = value.identity
         self.log("Opened %s (%s, %s)" % ( ident['serial'], ident['model'], ident['path'] ))
@@ -1057,21 +1180,55 @@ class App(object):
 
     def _close_session(self):
         old, self.session = self.session, None
-        self.snapshot = None
+        self.cancelled.set()
+        self.cancelled = threading.Event()
+        self.pending.clear()
+        self.selection = None
+        self.snapshot = self.receiver = self.receiver_at = self.receiver_attempt_at = None
+        self._plan_session = self._plan_base = self._plan_source = None
+        self.editor_filled = self.editor_dirty = False
+        self.write_button.configure(text = "Review and write…")
         self._set_editor_state(False)
+        self._set_receiver_controls(False)
+        self._clear_status()
         if old is not None:
-            self.worker.submit('closed', old.close)
+            self.worker.submit(( self.cancelled, 'closed' ), old.close)
 
 
     def _toggle_simulation(self):
+        requested = self.simulate_var.get()
+        self.simulate_var.set(bool(self.simulate))
+        if self.busy():
+            self.log("Wait for the current operation to finish before switching clocks.")
+            return
+        if not requested and "LBGPSDO_SIMULATE" in os.environ:
+            self.log("Real clocks are disabled by LBGPSDO_SIMULATE. Restart without it to use USB.")
+            return
         self.searching = False
+        self.reconnect_at = None
         self.failures = 0
-        self.simulate = "normal" if self.simulate_var.get() else None
+        self.backend_ready = False
         self._set_title()
         self._close_session()
-        self._clear_status()
-        self.submit('simulate', use_simulation, self.simulate)
-        self.log("Using %s" % ( "a simulated clock" if self.simulate else "real clocks" ))
+        self.devices = []
+        self.device_box.configure(values = [])
+        self.device_var.set("")
+        self.submit('simulate', use_simulation, "normal" if requested else None)
+
+
+    def _on_simulate(self, ok, value):
+        # Do not queue a scan alongside simulator setup. The worker continues
+        # after a failed job and discovery could otherwise reach real hardware.
+        if not ok:
+            self._set_banner("bad", "Clock setup failed. Discovery stopped.", error_text(value))
+            self.log("Clock setup failed: %s" % error_text(value))
+            return
+        self.target = None
+        self.simulate = value
+        self.backend_ready = True
+        self.simulate_var.set(bool(value))
+        self._set_title()
+        self.log("Using %s" % ( "a simulated clock" if value else "real clocks" ))
         self.scan()
 
 
@@ -1088,13 +1245,13 @@ class App(object):
         if self.session and not self.busy():
             self.refresh()
             if self.auto_receiver.get() and 'receiver' not in self.pending and self._receiver_can_answer() and \
-               ( self.receiver_at is None or time.monotonic() - self.receiver_at > RECEIVER_EVERY_S ):
+               ( self.receiver_attempt_at is None or time.monotonic() >= self.receiver_attempt_at + RECEIVER_EVERY_S ):
                 self.read_receiver()
         elif not self.session and self.reconnect_at and time.monotonic() > self.reconnect_at:
             self.reconnect_at = None
             self.scan()
         if self.receiver_at is not None and self._receiver_can_answer():
-            self.receiver_age.configure(text = "read %d s ago" % ( time.monotonic() - self.receiver_at ))
+            self._update_banner()
         self.root.after(REFRESH_MS, self._tick)
 
 
@@ -1111,7 +1268,6 @@ class App(object):
         delay = reconnect_delay(self.failures, self.reconnect_s)
         self.log("Lost the clock: %s" % error_text(error))
         self._close_session()
-        self._clear_status()
         self._set_banner('bad', *lost_banner(error_text(error), self.failures, delay))
         self.searching = True
         self.reconnect_at = time.monotonic() + delay
@@ -1120,8 +1276,23 @@ class App(object):
     def _clear_status(self):
         for label in self.clock_rows.values():
             label.configure(text = "", foreground = "")
-        self._show_receiver_rows([ ( "Receiver", "not read yet" ) ])
+        text = "Passive mode. Only status and settings are read." if self.passive else "not read yet"
+        self._show_receiver_rows([ ( "Receiver", text ) ])
         self.receiver_age.configure(text = "")
+
+
+    def _display_status(self, st):
+        rows = self.clock_rows
+        if st:
+            rows['pll'].configure(text = "● locked" if st['pll_lock'] else "● unlocked",
+                                  foreground = COLOURS['good'] if st['pll_lock'] else COLOURS['bad'])
+            rows['flag'].configure(text = "locked" if st['sat_lock'] else "unlocked",
+                                   foreground = "" if st['sat_lock'] else COLOURS['warn'])
+            rows['loss'].configure(text = str(st['loss_count']))
+        else:
+            rows['pll'].configure(text = "no status report", foreground = COLOURS['warn'])
+            rows['flag'].configure(text = "", foreground = "")
+            rows['loss'].configure(text = "")
 
 
     def _on_snapshot(self, ok, value):
@@ -1136,20 +1307,10 @@ class App(object):
         self.failures = 0
         previous_errors = self.snapshot['errors'] if self.snapshot else {}
         self.snapshot = value
-        st = value['status']
         rows = self.clock_rows
-        if st:
-            rows['pll'].configure(text = "● locked" if st['pll_lock'] else "● unlocked",
-                                  foreground = COLOURS['good'] if st['pll_lock'] else COLOURS['bad'])
-            rows['flag'].configure(text = "locked" if st['sat_lock'] else "unlocked",
-                                   foreground = "" if st['sat_lock'] else COLOURS['warn'])
-            rows['loss'].configure(text = str(st['loss_count']))
-        else:
-            rows['pll'].configure(text = "no status report", foreground = COLOURS['warn'])
-            rows['flag'].configure(text = "", foreground = "")
-            rows['loss'].configure(text = "")
-            if value['status_error']:
-                self.log(value['status_error'])
+        self._display_status(value['status'])
+        if value['status_error']:
+            self.log(value['status_error'])
         config, freq = value['config'], value['freq'] or {}
         for n in ( 1, 2 ):
             on = config['out%d' % n]
@@ -1174,7 +1335,17 @@ class App(object):
     def _update_banner(self):
         if not self.snapshot:
             return
-        level, text, note = verdict(self.snapshot['status'], self.receiver)
+        if self.receiver_at is not None and self._receiver_can_answer():
+            now = time.monotonic()
+            age = now - self.receiver_at
+            self.receiver_age.configure(text = f"last answer {int(age)} s ago")
+            if now >= self.receiver_at + RECEIVER_MAX_AGE_S and self.receiver and self.receiver['answered']:
+                self.receiver = None
+                self._show_receiver_rows([ ( "Receiver", "last answer expired" ) ])
+        evidence = self.receiver if self.session.ask_receiver else { 'receiver_data': False }
+        level, text, note = verdict(self.snapshot['status'], evidence)
+        if self.session.passive and not self.passive:
+            note = " ".join(filter(None, ( note, SERIAL_NOTE )))
         self._set_banner(level, text, note)
 
 
@@ -1184,41 +1355,56 @@ class App(object):
         if not self.session or 'receiver' in self.pending or not self._receiver_can_answer():
             return
         self.receiver_button.configure(state = "disabled")
+        self.receiver_attempt_at = time.monotonic()
         self.submit('receiver', self.session.read_receiver)
 
 
     def _set_receiver_controls(self, usable):
         # A clock that cannot pass receiver data on is never asked: no
         # button, no "every minute", no age of the last answer.
-        state = "normal" if usable else "disabled"
+        passive = self.passive or (self.session is not None and self.session.passive)
+        ask = not self.passive and (self.session is None or self.session.ask_receiver)
+        command_state = "disabled" if passive else "normal"
+        self.filemenu.entryconfigure("Restore settings*", state = command_state)
+        for label in ("Blink the LED of output 1", "Blink the LED of output 2", "Check the setup*", "Run the self-test*"):
+            self.clockmenu.entryconfigure(label, state = command_state)
+        state = "normal" if usable and ask else "disabled"
         self.receiver_button.configure(state = state)
         self.auto_receiver_check.configure(state = state)
-        self.receiver_age.configure(text = "" if usable else "not available on this clock")
+        self.receiver_age.configure(text = "" if usable or not self.session else "not available on this clock")
 
 
     def _receiver_can_answer(self):
         # False once the clock turned out to have no room for receiver data;
         # the device layer then sends no receiver query anyway.
-        return not ( self.receiver and self.receiver.get('receiver_data') is False )
+        return (self.session is not None and self.session.ask_receiver and
+                not ( self.receiver and self.receiver.get('receiver_data') is False ))
 
 
     def _on_receiver(self, ok, value):
         self.receiver_button.configure(state = "normal")
-        self.receiver_at = time.monotonic()
         if not ok:
             if isinstance(value, GPSDODeviceError):
                 self._lost(value)
             else:
+                self.receiver = None
+                self._show_receiver_rows([ ( "Receiver", "read failed. See the log." ) ])
+                self._update_banner()
                 self.log("Reading the receiver failed: %s" % error_text(value))
             return
         self.receiver = value['view']
+        # The receiver poll itself can report a more recent PLL unlock.
+        if (self.snapshot and value.get('status') and
+                time.monotonic() < value['sampled_at'] + RECEIVER_MAX_AGE_S):
+            self.snapshot['status'] = value['status']
+            self._display_status(value['status'])
         self._show_receiver_rows(self.receiver['rows'])
         if not self.receiver['receiver_data']:
             self._set_receiver_controls(False)
             self.log("The receiver of this clock cannot be asked: its status reports have no room for "
                      "receiver data. Lock is judged by the PLL and the clock's own GPS flag.")
-        else:
-            self.receiver_age.configure(text = "read just now")
+        elif self.receiver['answered']:
+            self.receiver_at = value['sampled_at']
         self._update_banner()
 
 
@@ -1253,7 +1439,7 @@ class App(object):
 
     def _on_preset(self, _event = None):
         p = self.presets.get(self.preset_var.get())
-        if not p or not self.session:
+        if not p or not self.session or self.session.passive:
             return
         try:
             lbgpsdo.check_backup_target(p.get('meta', {}), self.session.identity['serial'], self.session.identity['usb_id'])
@@ -1296,7 +1482,7 @@ class App(object):
 
 
     def review(self):
-        if not self.session or not self.snapshot or self.busy():
+        if not self.session or self.session.passive or not self.snapshot or self.busy():
             return
         try:
             wanted = self.wanted()
@@ -1314,7 +1500,7 @@ class App(object):
 
 
     def _review_data(self, data, source):
-        if not self.session or not self.snapshot or self.busy():
+        if not self.session or self.session.passive or not self.snapshot or self.busy():
             return
         self._plan_session = self.session
         current = self.snapshot['config']
@@ -1328,7 +1514,7 @@ class App(object):
         self.write_button.configure(text = "Review and write…")
         session, source, base = self._plan_session, self._plan_source, self._plan_base
         self._plan_session = self._plan_source = self._plan_base = None
-        if session is not self.session:
+        if not session or session is not self.session or session.passive:
             self.log("Clock changed during review. Nothing written.")
             return
         if not ok:
@@ -1408,7 +1594,7 @@ class App(object):
 
 
     def restore_from_file(self):
-        if not self.session or self.busy():
+        if not self.session or self.session.passive or self.busy():
             return
         session = self.session
         directory = backup_dir()
@@ -1420,7 +1606,7 @@ class App(object):
 
 
     def restore_file(self, path):
-        if not self.session:
+        if not self.session or self.session.passive:
             return
         try:
             data, meta = load_settings_file(path)
@@ -1435,11 +1621,14 @@ class App(object):
     # Other actions
 
     def identify(self, output):
-        if not self.session:
+        if not self.session or self.session.passive:
             return
         self.submit('identify', self.session.identify, output)
         session = self.session
-        self.root.after(IDENTIFY_S * 1000, lambda: self.worker.submit('identify_off', session.identify, 0))
+        def stop_blinking():
+            if session is self.session and not self.closing:
+                self.submit('identify_off', session.identify, 0)
+        self.root.after(IDENTIFY_S * 1000, stop_blinking)
         self.log("Blinking the LED of output %d for %d s (the output must be on)." % ( 1 if output == GPSDO.OUTPUT1 else 2, IDENTIFY_S ))
 
 
@@ -1449,24 +1638,17 @@ class App(object):
 
 
     def doctor(self):
-        if self.busy():
+        if self.passive or (self.session and self.session.passive) or not self.backend_ready or self.busy():
             return
-        old, self.session = self.session, None
-        self._set_editor_state(False)
-
-        def job():
-            if old is not None:
-                old.close()
-            return lbgpsdo.doctor()
-
-        self.submit('doctor', job)
+        self._close_session()
+        self.submit('doctor', lbgpsdo.doctor)
 
 
     def selftest(self):
-        if self.busy() or not self.session:
+        if self.busy() or not self.session or self.session.passive:
             return
         self.log("Self-test started: reads status, settings and the receiver; writes nothing.")
-        self.submit('selftest', lbgpsdo.selftest, self.session.device)
+        self.submit('selftest', self.session.selftest)
 
 
     def _on_selftest(self, ok, value):
@@ -1514,7 +1696,11 @@ class App(object):
     def _drain(self):
         try:
             while True:
-                kind, ok, value = self.results.get_nowait()
+                ( cancelled, kind ), ok, value = self.results.get_nowait()
+                if cancelled.is_set():
+                    if kind == 'open' and ok and value is not None:
+                        self.worker.submit(( cancelled, 'closed' ), value.close)
+                    continue
                 self.pending.discard(kind)
                 handler = getattr(self, "_on_" + kind, None)
                 if handler is not None:
@@ -1532,8 +1718,9 @@ class App(object):
 
     def close(self):
         self.closing = True
+        self.cancelled.set()
         if self.session is not None:
-            self.worker.submit('closed', self.session.close)
+            self.worker.submit(( self.cancelled, 'closed' ), self.session.close)
         self.worker.stop()
         self.worker.join(timeout = 3)
         self.root.destroy()
@@ -1685,7 +1872,6 @@ class SmokeTest(object):
         # asked, and the receiver controls say so.
         app._close_session()
         app.submit('simulate', use_simulation, "fw105")
-        app.scan()
         yield "opening a clock on firmware 1.05", lambda: app.session is not None and app.receiver is not None \
             and 'receiver' not in app.pending and not app.busy()
         self.check(app.receiver['receiver_data'] is False, "receiver view: %r" % app.receiver)
@@ -1747,6 +1933,8 @@ def build_parser():
         prog = "lbgpsdo-gui",
         description = "Desktop window for Leo Bodnar GPS Reference Clocks (LBE-1418 family and Mini).")
     parser.add_argument('--version', action = 'version', version = "%(prog)s " + __version__)
+    parser.add_argument('--passive', action = 'store_true',
+                        help = "Monitor status and settings only. No receiver polls, setup checks or clock commands")
     parser.add_argument('--simulate', nargs = '?', const = "normal", metavar = "KIND",
                         help = "Use a simulated clock instead of hardware: normal (default), ublox7, nofix, fw105 or mini")
     parser.add_argument('--smoke-test', action = 'store_true',
@@ -1769,7 +1957,16 @@ def _say(stream, text, report = None):
 
 
 def main(argv = None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.simulate = simulation_spec(args.simulate)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.passive and (args.smoke_test or args.require_hidapi):
+        parser.error("--passive cannot be combined with smoke testing")
+    if args.require_hidapi and args.simulate is not None:
+        parser.error("--require-hidapi cannot be combined with a requested simulation")
 
     report = args.smoke_report
     if tk is None:
@@ -1797,7 +1994,7 @@ def main(argv = None):
         os.environ['LBGPSDO_BACKUPS'] = tempfile.mkdtemp(prefix = "lbgpsdo-smoke-")
 
     root = tk.Tk()
-    app = App(root, simulate = args.simulate)
+    app = App(root, simulate = args.simulate, passive = args.passive)
     if args.smoke_test:
         smoke = SmokeTest(app)
     root.mainloop()

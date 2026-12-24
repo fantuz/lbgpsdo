@@ -444,8 +444,9 @@ def test_142x_rechecks_each_command(fake, monkeypatch):
 
 
 @pytest.mark.parametrize("argv", [ ["list"], ["monitor"], ["modify", "--f1", "12000000"] ])
-def test_classic_simulation_never_opens_a_real_clock(monkeypatch, capsys, argv):
-    monkeypatch.setenv("LBGPSDO_SIMULATE", "normal")
+@pytest.mark.parametrize("scenario", ["normal", ""])
+def test_classic_simulation_never_opens_a_real_clock(monkeypatch, capsys, argv, scenario):
+    monkeypatch.setenv("LBGPSDO_SIMULATE", scenario)
     monkeypatch.setattr(lbe142x, "_hid", lambda: pytest.fail("unexpected HID access"))
     monkeypatch.setattr(lbe142x, "find_nmea_port", lambda _: pytest.fail("unexpected port access"))
     rc, _, err = run(capsys, *argv)
