@@ -89,6 +89,17 @@ def test_missing_level_does_not_hide_known_limit_failures(capsys, monkeypatch, c
     assert "frequencies_hz" not in result
 
 
+def test_phase_detector_warning_matches_enforced_range(capsys, monkeypatch):
+    # The validator uses 10 kHz even though the chip's manual lists 2 kHz.
+    for fin in (19998, 4000002):
+        rc, result = run(capsys, monkeypatch, dict(fin=fin, n3=2))
+        assert rc == 2 and result['status'] == "invalid"
+        assert "10 kHz to 2 MHz" in result['errors']['f3']
+    for fin in (20000, 4000000):
+        _, result = run(capsys, monkeypatch, dict(fin=fin, n3=2))
+        assert result['status'] == "partial" and result['errors'] == {}
+
+
 def test_sparse_checks_depend_only_on_fields_present(capsys, monkeypatch):
     data = dict(nc2_ls=24, skew=99, fin=97600, n3=1, n2_hs=10, n2_ls=6250)
     rc, result = run(capsys, monkeypatch, data)
