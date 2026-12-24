@@ -55,6 +55,13 @@ jobs:
           LBGPSDO_SIMULATE=ublox7 python lbgpsdo.py status
       - name: Package builds
         run: python -m build --sdist --wheel --outdir dist .
+      - name: Verify the installed wheel and both physical loaders without USB access
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-check"
+          python_bin="$RUNNER_TEMP/wheel-check/bin/python"
+          "$python_bin" -m pip install --only-binary=hidapi -c packaging/requirements-build.txt packaging dist/*.whl
+          "$python_bin" -m pip check
+          "$python_bin" -I packaging/check_hid_wheel.py
 
   packages:
     name: Check for reusable tagged packages
@@ -85,7 +92,9 @@ jobs:
     needs: packages
     if: needs.packages.outputs.verified != 'true'
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    # Keep the first build on macOS 26. Retry unavailable Apple Silicon
+    # capacity on another native image without changing the target or tests.
+    runs-on: ${{ github.run_attempt == '2' && matrix.retry_os || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -93,7 +102,7 @@ jobs:
         include:
           - {target: windows-x86_64, os: windows-2025, arch: x64}
           - {target: windows-arm64, os: windows-11-arm, arch: arm64}
-          - {target: macos-arm64, os: macos-26, arch: arm64}
+          - {target: macos-arm64, os: macos-26, retry_os: macos-15, arch: arm64}
           - {target: macos-x86_64, os: macos-26-intel, arch: x64}
           # Ubuntu 22.04 (glibc 2.35), so the Linux builds also run on Debian 12.
           - {target: linux-x86_64, os: ubuntu-22.04, arch: x64}
@@ -114,7 +123,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth libtk8.6
       - name: Install build tools
-        run: python -m pip install -r packaging/requirements-build.txt
+        run: python -m pip install --only-binary=hidapi -r packaging/requirements-build.txt
       - name: Offline tests
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}python -m pytest -q tests
       - name: Build, smoke test and archive

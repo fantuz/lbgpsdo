@@ -11,7 +11,7 @@ license = "GPL-3.0-or-later"
 license-files = ["COPYING.md"]
 authors = [ { name = "Mario Haustein" } ]
 requires-python = ">=3.10"
-dependencies = ["hid"]
+dependencies = ["hidapi>=0.16,<0.17"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
@@ -35,7 +35,7 @@ Homepage = "https://github.com/fantuz/lbgpsdo"
 Upstream = "https://github.com/hamarituc/lbgpsdo"
 
 [tool.setuptools]
-py-modules = ["lbgpsdo", "lbe142x", "lbgpsdo_gui", "lbgpsdo_sim"]
+py-modules = ["lbgpsdo", "lbe142x", "lbgpsdo_gui", "lbgpsdo_sim", "lbgpsdo_hid"]
 
 [tool.setuptools.dynamic]
 version = { attr = "lbgpsdo.__version__" }

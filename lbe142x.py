@@ -32,8 +32,10 @@ import struct
 import sys
 import time
 
+from lbgpsdo_hid import load_backend
 
-__version__ = "0.4.6"
+
+__version__ = "0.4.7"
 
 
 hid = None
@@ -42,18 +44,9 @@ def _hid():
     global hid
     if hid is None:
         try:
-            import hid as _hidmodule
-        except ImportError as e:
-            raise GPSDODeviceError(
-                "The python 'hid' package (and the hidapi library) is required "
-                "to access a device: %s" % e)
-        if not hasattr(_hidmodule, "Device") and hasattr(_hidmodule, "device"):
-            # PyPI's 'hidapi' (Debian and Ubuntu: python3-hid) has another
-            # interface than PyPI's 'hid'. lbgpsdo.py has the adapter, which
-            # also prefers the hidraw module on Linux.
-            from lbgpsdo import _CythonHidapi
-            _hidmodule = _CythonHidapi(_hidmodule)
-        hid = _hidmodule
+            hid = load_backend()
+        except ImportError as exc:
+            raise GPSDODeviceError(str(exc)) from exc
     return hid
 
 

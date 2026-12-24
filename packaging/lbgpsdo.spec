@@ -7,10 +7,10 @@ from pathlib import Path
 from runpy import run_path
 
 root = Path(SPECPATH).parent
-version = run_path(str(root / "lbgpsdo.py"))["__version__"]
+version = run_path(str(root / "packaging" / "release.py"))["VERSION"]
 assets = root / "assets"
 
-# lbgpsdo imports hid (and hidraw on Linux) inside a function and the
+# lbgpsdo_hid imports hid (and hidraw on Linux) inside a function and the
 # simulated clock only when asked for, so name them explicitly.
 hidden = [ "hid", "lbgpsdo_sim" ]
 if sys.platform.startswith("linux"):
@@ -32,7 +32,7 @@ cli = Analysis(
     hiddenimports = hidden,
     excludes = common_excludes + [ "tkinter", "_tkinter" ],
 )
-# lbe142x (LBE-1420/1421/1423) borrows the cython-hidapi adapter of lbgpsdo.
+# lbe142x also uses the classic tool's clock identity and write checks.
 lbe = Analysis(
     [ str(root / "lbe142x.py") ],
     pathex = [ str(root) ],

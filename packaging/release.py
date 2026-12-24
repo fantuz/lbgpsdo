@@ -14,13 +14,15 @@ plus a download table. CI runs it in the publish job.
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
-from runpy import run_path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = run_path(str(ROOT / "lbgpsdo.py"))["__version__"]
+# Read the same literal as setuptools without importing the application or its siblings.
+VERSION = re.search(r'^__version__ = "(\d+\.\d+\.\d+)"$',
+                    (ROOT / "lbgpsdo.py").read_text(encoding="utf-8"), re.MULTILINE)[1]
 TAG = "v" + VERSION
 
 TARGETS = \

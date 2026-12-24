@@ -27,8 +27,10 @@ import struct
 import sys
 import time
 
+from lbgpsdo_hid import _CythonHidapi, load_backend
 
-__version__ = "0.4.6"
+
+__version__ = "0.4.7"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
@@ -47,86 +49,10 @@ def _hid():
             hid = lbgpsdo_sim.SimulatedHid.from_spec(os.environ["LBGPSDO_SIMULATE"])
             return hid
         try:
-            import hid as _hidmodule
-        except ImportError as e:
-            raise GPSDODeviceError(
-                "The python 'hid' package (and the hidapi library) is required "
-                "to access a device: %s" % e)
-        if not hasattr(_hidmodule, "Device") and hasattr(_hidmodule, "device"):
-            _hidmodule = _CythonHidapi(_hidmodule)
-        hid = _hidmodule
+            hid = load_backend()
+        except ImportError as exc:
+            raise GPSDODeviceError(str(exc)) from exc
     return hid
-
-
-class _CythonHidapi:
-    """
-    Make cython-hidapi look like pyhidapi.
-
-    Two python packages install a module named `hid`. PyPI's `hid` (pyhidapi)
-    has the class `Device`; PyPI's `hidapi`, which Debian and Ubuntu ship as
-    `python3-hid`, has `device` with another calling convention. The latter
-    also brings a separate `hidraw` module on Linux. It is preferred, because
-    the plain `hid` module then uses libusb, which needs access to the raw USB
-    device and takes the device away from the kernel driver.
-    """
-
-    def __init__(self, module):
-        if sys.platform.startswith("linux"):
-            try:
-                import hidraw
-                module = hidraw
-            except ImportError:
-                pass
-        self.module = module
-
-
-    def enumerate(self, vid = 0, pid = 0):
-        return self.module.enumerate(vid, pid)
-
-
-    def Device(self, path):
-        return _CythonHidapiDevice(self.module, path)
-
-
-
-class _CythonHidapiDevice:
-    """
-    An open device of cython-hidapi with the methods of `hid.Device`.
-    """
-
-    def __init__(self, module, path):
-        self.device = module.device()
-        self.device.open_path(path)
-
-
-    def _check(self, result):
-        # Depending on its version the library returns -1 instead of raising.
-        if isinstance(result, int) and result < 0:
-            raise OSError(self.device.error() or "transfer failed")
-        return result
-
-
-    @property
-    def serial(self):
-        return self.device.get_serial_number_string()
-
-
-    def send_feature_report(self, data):
-        return self._check(self.device.send_feature_report(data))
-
-
-    def get_feature_report(self, report_id, size):
-        return bytes(self._check(self.device.get_feature_report(report_id, size)))
-
-
-    def read(self, size, timeout = None):
-        # A timeout of 0 means "wait forever" for cython-hidapi.
-        return bytes(self._check(self.device.read(size, 0 if timeout is None else max(1, timeout))))
-
-
-    def close(self):
-        self.device.close()
-
 
 
 USB_VENDOR_ID = 0x1dd2
@@ -3017,7 +2943,7 @@ def doctor(receiver = False):
         else:
             add("hidapi", "ok", "python 'hid' package and hidapi library loaded")
     except GPSDODeviceError as e:
-        add("hidapi", "fail", "%s. Install the hidapi library (Debian/Ubuntu: apt install python3-hid, or libhidapi-hidraw0 and 'pip install hid')." % e)
+        add("hidapi", "fail", str(e))
         return checks
 
     # /lib is a link to /usr/lib on merged-usr systems, look there only once.

@@ -55,21 +55,28 @@ output or Mini clock. The demos include firmware 1.17 with a 6.100 GHz
 oscillator warning and firmware 1.05 with an unlocked PLL. In a desktop
 browser with WebHID you can also choose a classic clock to view status,
 calculated output frequencies and the last minute of lock history.
-Hardware support is experimental.
+Hardware support is experimental. Desktop archives include the `web`
+folder and local startup instructions in `README.txt` starting with v0.4.7.
+For v0.4.6 or earlier, follow the [source checkout instructions](web/README.md)
+in the current `master` branch.
 
 Installation
 ------------
 
-You need a python package for the hidapi C library. Either of these works:
+The desktop packages and new pip installs use
+[`hidapi`](https://pypi.org/project/hidapi/). Both CLIs share the physical
+device loader in `lbgpsdo_hid.py`. Keep that file beside the scripts when
+running from source. On Debian or Ubuntu you can use the distribution's
+`python3-hid` with the system interpreter. Linux prefers the `hidraw`
+module for both discovery and opening.
 
-* `python3-hid` on Debian and Ubuntu (`apt install python3-hid`). It is the
-  package [`hidapi`](https://github.com/trezor/cython-hidapi) on PyPI.
-* [`hid`](https://github.com/apmorton/pyhidapi) from PyPI, which also needs the
-  C library (`apt install libhidapi-hidraw0` on Debian and Ubuntu).
-
-Both install a module named `hid`, so do not mix them in one environment. The offline
-commands (`analyze`, `compute`, `pll`) and the Python API for frequency
-planning work without it.
+Existing [`hid`](https://github.com/apmorton/pyhidapi) installations with
+the native HIDAPI library still work from source. The two distributions
+share the import name `hid`. When upgrading an older pip installation,
+start a fresh virtual environment. Pip can leave the old provider installed
+alongside the new one, in which case the tools refuse to open hardware.
+There is no need to remove system packages. Offline planning, simulation
+and backup inspection work from source without a HID binding.
 
 You can run the scripts straight from a checkout, or install the package
 with pip, which also puts the `lbgpsdo`, `lbe142x` and `lbgpsdo-gui` commands
@@ -79,8 +86,7 @@ on your `PATH`:
 $ pip install git+https://github.com/fantuz/lbgpsdo
 ```
 
-If the package is not provided by your linux distribution you can create an
-virtual python environment.
+To run a checkout in a fresh Python environment on Linux or macOS:
 
 ```
 $ virtualenv DIRECTORY
@@ -133,7 +139,7 @@ fix (see [Showing status](#showing-status)).
 ```
 $ ./lbgpsdo.py doctor --receiver
 [OK  ] python                       Python 3.12.3
-[OK  ] hidapi                       python 'hid' package and hidapi library loaded
+[OK  ] hidapi                       python 'hidapi' package (python3-hid) loaded, using its hidraw module
 [OK  ] udev rule                    found /etc/udev/rules.d/99-lbgpsdo.rules
 [OK  ] device G42610 (/dev/hidraw0) GPS Reference Clock (dual output, LBE-1418 family), firmware 1.17, GPS flag locked, PLL locked, loss count 1, output 1 10000000 Hz, output 2 25000000 Hz
 [OK  ] receiver G42610              3D fix (valid), 9 of 12 satellites used, best 41 dB-Hz, antenna OK, time +-25 ns, frequency +-0.31 ppb
@@ -148,6 +154,9 @@ For local permission errors, check the udev rule above.
 to share, use the following commands.
 
 ### Diagnostics for classic and Mini clocks
+
+The following commands are available in the current source and in desktop
+packages starting with v0.4.7.
 
 ```sh
 lbgpsdo report
