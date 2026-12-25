@@ -190,7 +190,7 @@ def test_receiver_view_from_simulated_clock(sim):
         s.close()
     rows = dict(r['view']['rows'])
     assert r['view']['fix_ok'] is True
-    assert rows['Satellites'].startswith("9 used of 12 tracked")
+    assert rows['Satellites'].startswith("9 used of 11 tracked")
     assert rows['Antenna'] == "OK, power on"
     assert rows['Receiver'] == "software 1.00 (59842), hardware 00040007"
     assert rows['Accuracy'] == "time ±25 ns, frequency ±0.31 ppb (receiver's estimate)"
@@ -272,12 +272,12 @@ def test_simulated_clock_with_unreadable_settings(sim):
 
 @pytest.fixture
 def high_oscillator(sim):
-    # Divider example from hamarituc/lbgpsdo#3 on a simulated dual-output
-    # clock. Both outputs are 10 MHz and only the oscillator check fails.
+    # Both outputs are 10 MHz and only the oscillator check fails. 6.2 GHz
+    # is above the chip's range and, unlike 6.1 GHz, no factory setting.
     h = sim("ublox7")
     g = GPSDO()
-    g.update(out1=True, out2=True, level=3, fin=97600, n3=1, n2_hs=10,
-             n2_ls=6250, n1_hs=5, nc1_ls=122, nc2_ls=122, skew=0, bw=9)
+    g.update(out1=True, out2=True, level=3, fin=99200, n3=1, n2_hs=10,
+             n2_ls=6250, n1_hs=5, nc1_ls=124, nc2_ls=124, skew=0, bw=9)
     h.clocks[0]._load(g)
     s = session(h)
     try:
@@ -295,7 +295,7 @@ def test_output_only_keeps_existing_oscillator(high_oscillator, backups, monkeyp
     s, dev = high_oscillator
     before = s.snapshot()
     assert set(before['errors']) == {'fosc'}
-    assert before['freq']['fosc'] == 6100000000
+    assert before['freq']['fosc'] == 6200000000
     fout = before['freq']['fout1'], before['freq']['fout2']
     assert fout == (10000000, 10000000)
     wanted = dict(out1=True, out2=True, level=3, f1=fout[0], f2=fout[1])
@@ -304,12 +304,12 @@ def test_output_only_keeps_existing_oscillator(high_oscillator, backups, monkeyp
     assert not gui.changes_pll(changes) and freq == before['freq']
     warning = gui.review_warning(changes, freq, before['config'])
     assert 'Standard restore will reject' in warning and 'editor' in warning
-    assert "6.100 GHz" in warning and "unchanged" in warning
+    assert "6.200 GHz" in warning and "unchanged" in warning
     path = s.write(before['config'], target)
     assert [c[1] for c in dev.commands] == commands
     data, meta = gui.load_settings_file(path)
     assert data == before['config']
-    assert '6.100 GHz' in meta['restore_warning']
+    assert '6.200 GHz' in meta['restore_warning']
     after = s.snapshot()
     assert after['config'] == dict(before['config'], **edit)
     assert after['errors'] == before['errors']
@@ -335,7 +335,7 @@ def test_frequency_edit_from_high_oscillator_needs_valid_new_plan(high_oscillato
                                             dict(out1=True, out2=True, level=3, f1=10000000, f2=25000000))
     assert GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX
     warning = gui.review_warning(changes, freq, current)
-    assert gui.PLL_WARNING in warning and 'reference only' in warning and '6.100 GHz' in warning
+    assert gui.PLL_WARNING in warning and 'reference only' in warning and '6.200 GHz' in warning
     path = s.write(current, target)
     assert 'restore_warning' in gui.load_settings_file(path)[1]
     assert [c[1] for c in dev.commands] == [4]
@@ -354,10 +354,34 @@ def test_manual_backup_reports_restore_limits(high_oscillator, tmp_path):
     app.show_info = lambda title, text: messages.append((title, text))
     app._on_backup(True, value)
     assert messages == [("Backup saved for reference only", meta['restore_warning'])]
-    assert "6.100 GHz" in messages[0][1]
+    assert "6.200 GHz" in messages[0][1]
     with pytest.raises(GPSDOConfigurationException, match="fosc"):
         gui.plan_config(s.snapshot()['config'], data)
     assert not dev.commands
+
+
+def test_factory_setting_survives_change_and_restore(sim, backups):
+    """A frequency change on a clock in factory state can be undone."""
+    h = sim("factory")
+    s = gui.ClockSession(h.clocks[0].dinfo(), only_clock=True)
+    try:
+        snap = s.snapshot()
+        factory = snap['config']
+        assert snap['freq']['fosc'] == 6100000000 and not snap['errors']
+        new, changes, freq = gui.plan_change(factory, (10000000, 10000000),
+                                             dict(out1=True, out2=True, level=3, f1=10000000, f2=25000000))
+        # The solver itself stays inside the chip's range.
+        assert GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX
+        assert gui.review_warning(changes, freq, factory) == gui.PLL_WARNING
+        data, meta = gui.load_settings_file(s.write(factory, new))
+        assert 'restore_warning' not in meta
+        _, changes, freq = gui.plan_change(factory, (10000000, 10000000),
+                                           dict(out1=True, out2=True, level=2, f1=10000000, f2=10000000))
+        assert not gui.changes_pll(changes) and gui.review_warning(changes, freq, factory) == ""
+        s.write(s.snapshot()['config'], gui.plan_config(new, gui.config_with(new, data))[0])
+        assert s.snapshot()['config'] == factory
+    finally:
+        s.close()
 
 
 def test_valid_settings_get_no_restore_warning(sim, tmp_path):
@@ -375,7 +399,7 @@ def test_valid_settings_get_no_restore_warning(sim, tmp_path):
 
 def test_output_only_does_not_hide_other_errors(high_oscillator):
     s, dev = high_oscillator
-    current = dict(s.snapshot()['config'], skew=121)
+    current = dict(s.snapshot()['config'], skew=123)
     with pytest.raises(GPSDOConfigurationException, match="skew"):
         gui.plan_change(current, (10000000, 10000000),
                         dict(out1=True, out2=False, level=3, f1=10000000, f2=10000000))

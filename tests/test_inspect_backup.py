@@ -58,12 +58,12 @@ def test_redacts_identity_and_ignores_stored_warnings(capsys, monkeypatch, meta,
 
 
 def test_recomputes_oscillator_even_with_false_metadata(capsys, monkeypatch):
-    data = dict(SETTINGS, fin=97600, n3=1, n2_hs=10, n2_ls=6250, n1_hs=5,
-                nc1_ls=122, nc2_ls=122, meta={"restore_warning": "PRIVATE", "fosc": 5000000000})
+    data = dict(SETTINGS, fin=99200, n3=1, n2_hs=10, n2_ls=6250, n1_hs=5,
+                nc1_ls=124, nc2_ls=124, meta={"restore_warning": "PRIVATE", "fosc": 5000000000})
     rc, result = run(capsys, monkeypatch, data)
     assert rc == 2 and not result['ok'] and result['status'] == "invalid"
-    assert "6.100 GHz" in result['errors']['fosc']
-    assert result['frequencies_hz']['fosc']['value'] == 6100000000
+    assert "6.200 GHz" in result['errors']['fosc']
+    assert result['frequencies_hz']['fosc']['value'] == 6200000000
 
 
 @pytest.mark.parametrize("missing", lbgpsdo.CONFIG_KEYS)
@@ -77,7 +77,7 @@ def test_missing_fields_never_take_defaults(capsys, monkeypatch, missing):
 
 
 @pytest.mark.parametrize("changes, error", [
-    (dict(fin=97600, n3=1, n2_hs=10, n2_ls=6250, n1_hs=5, nc1_ls=122, nc2_ls=122), "fosc"),
+    (dict(fin=99200, n3=1, n2_hs=10, n2_ls=6250, n1_hs=5, nc1_ls=124, nc2_ls=124), "fosc"),
     (dict(skew=99), "skew"),
 ])
 def test_missing_level_does_not_hide_known_limit_failures(capsys, monkeypatch, changes, error):
@@ -101,7 +101,7 @@ def test_phase_detector_warning_matches_enforced_range(capsys, monkeypatch):
 
 
 def test_sparse_checks_depend_only_on_fields_present(capsys, monkeypatch):
-    data = dict(nc2_ls=24, skew=99, fin=97600, n3=1, n2_hs=10, n2_ls=6250)
+    data = dict(nc2_ls=24, skew=99, fin=99200, n3=1, n2_hs=10, n2_ls=6250)
     rc, result = run(capsys, monkeypatch, data)
     assert rc == 2 and result['status'] == "invalid"
     assert set(result['errors']) == {"skew", "fosc"}

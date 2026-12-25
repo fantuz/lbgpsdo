@@ -52,7 +52,8 @@ function showConfig(config) {
     set('u' + n, !config ? '' : mhz ? 'MHz' : 'kHz')
   }
   set('drive', config ? config.levelMa + ' mA' : '—')
-  set('osc', config ? (config.fosc / 1e9).toFixed(3) + ' GHz' : '—')
+  set('osc', config ? (config.fosc / 1e9).toFixed(3) + ' GHz' +
+    (config.factory ? ' (factory setting)' : '') : '—')
   notice('warning', config ? config.errors.join(' ') :
     'Settings unavailable. Passive status reports can still be displayed.')
 }

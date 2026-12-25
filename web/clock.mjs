@@ -30,29 +30,32 @@ function config(data, model) {
   const f3 = fin / n3
   const fosc = fin * n2hs * n2ls / n3
   const f1 = fosc / (n1hs * nc1), f2 = fosc / (n1hs * nc2)
+  // GPSDO.FACTORY_FOSC: Leo Bodnar's own setting for 10 MHz runs above the
+  // chip's range. Compare integers, before the division by N3.
+  const factory = fin * n2hs * n2ls === 6.1e9 * n3
   const errors = []
   if (f3 < 10000 || f3 > 2e6) errors.push('Phase detector outside 10 kHz–2 MHz.')
-  if (fosc < 4.85e9 || fosc > 5.67e9) errors.push('Oscillator outside 4.85–5.67 GHz.')
+  if (!factory && (fosc < 4.85e9 || fosc > 5.67e9)) errors.push('Oscillator outside 4.85–5.67 GHz.')
   if (f1 < 450 || f1 > 808e6) errors.push('Output 1 outside 450 Hz–808 MHz.')
   if (f2 < 450 || f2 > 808e6) errors.push('Output 2 outside 450 Hz–808 MHz.')
   if (b[19] > Math.max(0, nc2 - 2)) errors.push('Skew exceeds the output divider limit.')
   return {
     out1: Boolean(b[0] & 1), out2: model !== 'Mini' && Boolean(b[0] & 2),
-    levelMa: (b[1] + 1) * 8, f1, f2, fosc, errors
+    levelMa: (b[1] + 1) * 8, f1, f2, fosc, factory, errors
   }
 }
 
-// First 21 settings bytes from lbgpsdo_sim.SimulatedClock and the
-// high_oscillator fixture in tests/test_gui.py. All remaining bytes are zero.
+// First 21 settings bytes of the simulated clocks "normal" and "factory" in
+// lbgpsdo_sim.py. All remaining bytes are zero.
 const normal = [3, 0, 0, 18, 122, 3, 0, 0, 7, 249, 0, 0, 7, 49, 0, 0, 19, 0, 0, 0, 15]
-const warning = [3, 3, 64, 125, 1, 0, 0, 0, 6, 105, 24, 0, 1, 121, 0, 0, 121, 0, 0, 0, 9]
+const factorySettings = [3, 3, 64, 125, 1, 0, 0, 0, 6, 105, 24, 0, 1, 121, 0, 0, 121, 0, 0, 0, 9]
 
 export function demo(id) {
   const model = id === 'mini' ? 'Mini' : 'LBE-1418'
   const settings = new Uint8Array(60)
-  settings.set(id === 'warning' ? warning : normal)
+  settings.set(id === 'factory' ? factorySettings : normal)
   const packet = new Uint8Array(id === 'unlocked' ? 2 : 64)
-  packet.set([1, id === 'unlocked' ? 0x0f : id === 'warning' ? 1 : 0])
+  packet.set([1, id === 'unlocked' ? 0x0f : id === 'factory' ? 1 : 0])
   return {
     model, firmware: id === 'unlocked' ? '1.05' : '1.17',
     status: status(new DataView(packet.buffer)), config: config(new DataView(settings.buffer), model)

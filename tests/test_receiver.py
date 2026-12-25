@@ -138,7 +138,7 @@ def test_status_receiver_check_passes_on_a_clock_with_a_wrong_flag(sim, capsys):
     assert rc == 3 and "SAT unlocked" in out
     rc, out, _ = run(capsys, "status", "--receiver", "--check")
     assert rc == 0
-    assert "SAT unlocked" in out and "receiver: 3D fix (valid), 9 of 12 satellites used" in out
+    assert "SAT unlocked" in out and "receiver: 3D fix (valid), 9 of 11 satellites used" in out
     assert "disagrees" in out and "LOCKED" in out
 
 

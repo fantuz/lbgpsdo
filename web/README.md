@@ -41,6 +41,9 @@ For the LBE-142x family, use `lbe142x`.
 - Frequencies are calculated from the divider settings. A clock may
   report its GPS flag incorrectly. Use the desktop tools for the
   receiver's own fix. A locked PLL can coexist with a range warning.
+  An oscillator at 6.1 GHz is Leo Bodnar's
+  [factory setting](../README.md#factory-setting-with-a-61-ghz-oscillator)
+  and is marked as such.
 - **Disconnect** clears the live history and returns to simulation.
   There is no automatic reconnection. No settings writes, receiver
   requests, uploads, analytics or persistent storage are used. Browser

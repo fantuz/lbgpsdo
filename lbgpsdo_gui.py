@@ -272,7 +272,7 @@ def review_warning(changes, freq, current = None):
         if warning:
             return PLL_WARNING + "\n\nAutomatic backup for reference only. " + warning
         return PLL_WARNING
-    if not GPSDO.LIMIT_FOSC_MIN <= freq['fosc'] <= GPSDO.LIMIT_FOSC_MAX:
+    if not GPSDO.oscillator_ok(freq['fosc']):
         return ("The clock's existing settings give an internal oscillator frequency of "
                 "%.3f GHz, outside the checked range of %.2f to %.2f GHz. "
                 "This edit leaves the PLL and output frequencies unchanged. "
@@ -354,10 +354,30 @@ def receiver_view(result):
 NO_RECEIVER_DATA_ROW = ("cannot be asked: this clock's status reports have no room for receiver data "
                         "(firmware 1.05 of the LBE-1418). Lock is judged by the PLL and the clock's own GPS flag.")
 
-FLAG_NOTE = ("The clock's own GPS flag says unlocked, but its receiver has a fix. Some clocks "
-             "report this wrongly; the receiver and the PLL lock are the better guide. See the README.")
+FLAG_NOTE = ("The clock's own GPS flag says unlocked although its receiver has a fix. This is a known fault "
+             "of some clocks, seen with firmware 1.17 and a u-blox 7. Go by the receiver and the PLL lock.")
 
-SERIAL_NOTE = "Changes are disabled: the clock has no unique, usable USB serial."
+SERIAL_NOTE = ("Changes are disabled: the clock has no unique, usable USB serial. "
+               "Unplug the other clock and press Rescan.")
+
+ONLY_CLOCK_NOTE = ("The clock reports no usable serial number. It can be changed while it is "
+                   "the only connected clock of its model.")
+
+ONLY_CLOCK_WARNING = ("This clock reports no usable serial number. It is the only connected clock of its model, "
+                      "so the change goes to this one. Plug in no other clock of this model until it is done.")
+
+
+def flag_text(status, receiver = None):
+    """
+    (text, colour) for the clock's own GPS flag. It is no warning when the
+    receiver has a fix, because the banner goes by the receiver then.
+    """
+
+    if status['sat_lock']:
+        return ( "locked", "" )
+    if receiver and receiver.get('fix_ok'):
+        return ( "unlocked, although the receiver has a fix", "" )
+    return ( "unlocked", COLOURS['warn'] )
 
 
 def verdict(status, receiver = None):
@@ -476,15 +496,16 @@ class ClockSession(object):
     """
     An open clock. All methods block and are called from the worker thread.
 
-    A `passive` session sends no command to the clock. With `ask_receiver`
-    it may still query the GPS receiver, which changes no setting: this is
-    for a clock without a usable serial that is the only one of its model.
+    A `passive` session sends no command to the clock and does not query
+    its GPS receiver. `only_clock` is for a clock without a usable serial:
+    it accepts commands while it is the only one of its model.
     """
 
-    def __init__(self, dinfo, *, passive = False, ask_receiver = None):
+    def __init__(self, dinfo, *, passive = False, only_clock = False):
         self.passive = passive
-        self.ask_receiver = not passive if ask_receiver is None else ask_receiver
+        self.only_clock = only_clock
         self.device = GPSDODevice(dinfo)
+        self.device.only_clock = only_clock
         self.single_output = self.device.pid == PID_MINI
         d = self.device
         self.identity = \
@@ -525,22 +546,9 @@ class ClockSession(object):
             raise PermissionError("Clock commands are disabled in passive mode.")
 
 
-    def _verify_only_clock(self):
-        """The check before a receiver query when no serial can identify the clock."""
-        d = self.device
-        clocks = [ c for c in scan_devices() if c['product_id'] == d.pid ]
-        if len(clocks) != 1 or clocks[0]['path'] != d.path.encode() or lbgpsdo._usable_serial(clocks[0].get('serial_number')):
-            raise lbgpsdo.GPSDOIdentityError("This is no longer the only clock of its model without a usable serial. "
-                                             "Select the clock again.")
-
-
     def read_receiver(self, duration = RECEIVER_LISTEN_S):
-        if not self.ask_receiver:
-            self._require_active()
-        if self.passive:
-            self._verify_only_clock()
-        else:
-            lbgpsdo._verify_identity(self.device, lbgpsdo._hid())
+        self._require_active()
+        lbgpsdo._verify_identity(self.device, lbgpsdo._hid())
         # A slow poll or a blocked GUI must not make an old fix look new.
         sampled_at = time.monotonic()
         result = self.device.poll_gps_state(duration = duration)
@@ -660,8 +668,8 @@ def clock_identity(dinfo, devices):
 def only_clock_without_serial(dinfo, devices):
     """
     A clock without a usable serial can still be told apart when no other
-    clock of its model is connected. That is enough to ask its receiver,
-    never enough to change it.
+    clock of its model is connected. The device layer checks this again
+    before each command (see `lbgpsdo._verify_only_clock()`).
     """
 
     return (not lbgpsdo._usable_serial(dinfo.get('serial_number')) and
@@ -774,6 +782,8 @@ class App(object):
         self.cancelled = threading.Event()
         self.target = None
         self.selection = None
+        # USB path of the clock the user picked if no serial identifies it.
+        self.only_path = None
         self.editor_filled = False
         self.editor_dirty = False
         self._filling = False
@@ -1091,6 +1101,15 @@ class App(object):
         elif self.target is None and len(value) == 1 and clock_identity(value[0], value):
             self.open_device(value[0])
             return
+        elif self.only_path is not None:
+            # A rescan, or the check of the setup, of a clock the user picked.
+            for i, d in enumerate(value):
+                if d['path'] == self.only_path and only_clock_without_serial(d, value):
+                    self.device_box.current(i)
+                    self.selection = i
+                    if not self.session:
+                        self.open_device(d)
+                    return
 
         self.device_var.set("")
         self._close_session()
@@ -1101,7 +1120,8 @@ class App(object):
                              "The selected model and serial are missing or ambiguous. Select a clock to switch.")
         elif value:
             self._set_banner('unknown', "Select a clock",
-                             "A clock without a unique, usable serial can be read, but not changed.")
+                             "A clock without a usable serial is not opened by itself. "
+                             "It can be changed while it is the only one of its model.")
         else:
             self._set_banner('unknown', "No clock found",
                              "Check the USB cable and permissions. Clock > Simulated clock tries the window without hardware.")
@@ -1132,15 +1152,16 @@ class App(object):
         # but unidentifiable, so never reconnect automatically.
         self.target = clock_identity(dinfo, self.devices) or ()
         identifiable = bool(self.target)
-        passive = self.passive or not identifiable
-        ask_receiver = not self.passive and ( identifiable or only_clock_without_serial(dinfo, self.devices) )
+        only_clock = only_clock_without_serial(dinfo, self.devices)
+        self.only_path = dinfo['path'] if only_clock else None
+        passive = self.passive or not ( identifiable or only_clock )
         self._set_banner('unknown', "Opening %s" % ( dinfo.get('serial_number') or "the clock" ))
 
         def job():
-            session = ClockSession(dinfo, passive = passive, ask_receiver = ask_receiver)
+            session = ClockSession(dinfo, passive = passive, only_clock = only_clock)
             try:
                 # The clock may have changed between enumeration and open.
-                if identifiable:
+                if identifiable or only_clock:
                     lbgpsdo._verify_identity(session.device, lbgpsdo._hid())
                 return session
             except Exception:
@@ -1162,7 +1183,7 @@ class App(object):
             return
         self.session = value
         self._set_receiver_controls(True)
-        if not value.ask_receiver and not self.passive:
+        if value.passive and not self.passive:
             self._show_receiver_rows([ ( "Receiver", "Passive only. No unique, usable clock serial." ) ])
         self.searching = False
         ident = value.identity
@@ -1184,6 +1205,7 @@ class App(object):
         self.cancelled = threading.Event()
         self.pending.clear()
         self.selection = None
+        self.only_path = None
         self.snapshot = self.receiver = self.receiver_at = self.receiver_attempt_at = None
         self._plan_session = self._plan_base = self._plan_source = None
         self.editor_filled = self.editor_dirty = False
@@ -1282,12 +1304,12 @@ class App(object):
 
 
     def _display_status(self, st):
+        # The GPS flag row follows in _update_banner(): its meaning depends
+        # on the receiver.
         rows = self.clock_rows
         if st:
             rows['pll'].configure(text = "● locked" if st['pll_lock'] else "● unlocked",
                                   foreground = COLOURS['good'] if st['pll_lock'] else COLOURS['bad'])
-            rows['flag'].configure(text = "locked" if st['sat_lock'] else "unlocked",
-                                   foreground = "" if st['sat_lock'] else COLOURS['warn'])
             rows['loss'].configure(text = str(st['loss_count']))
         else:
             rows['pll'].configure(text = "no status report", foreground = COLOURS['warn'])
@@ -1324,7 +1346,8 @@ class App(object):
         rows['firmware'].configure(text = "%s (USB bcdDevice %s)" % ( ident['firmware'], ident['bcd'] ))
         rows['usb'].configure(text = "%s, %s" % ( ident['usb_id'], ident['path'] ))
         if value['errors'] and value['errors'] != previous_errors:
-            self.log("The clock's settings fail a check: %s" % "; ".join("%s: %s" % kv for kv in value['errors'].items()))
+            self.log("The clock's settings are outside the checked range: %s" %
+                     "; ".join(str(e).rstrip(".") for e in value['errors'].values()))
         self._update_banner()
         if not self.editor_filled or not self.editor_dirty:
             self._fill_editor()
@@ -1342,10 +1365,14 @@ class App(object):
             if now >= self.receiver_at + RECEIVER_MAX_AGE_S and self.receiver and self.receiver['answered']:
                 self.receiver = None
                 self._show_receiver_rows([ ( "Receiver", "last answer expired" ) ])
-        evidence = self.receiver if self.session.ask_receiver else { 'receiver_data': False }
-        level, text, note = verdict(self.snapshot['status'], evidence)
-        if self.session.passive and not self.passive:
-            note = " ".join(filter(None, ( note, SERIAL_NOTE )))
+        evidence = self.receiver if not self.session.passive else { 'receiver_data': False }
+        status = self.snapshot['status']
+        level, text, note = verdict(status, evidence)
+        if status:
+            flag, colour = flag_text(status, evidence)
+            self.clock_rows['flag'].configure(text = flag, foreground = colour)
+        if not self.passive and ( self.session.passive or self.session.only_clock ):
+            note = " ".join(filter(None, ( note, SERIAL_NOTE if self.session.passive else ONLY_CLOCK_NOTE )))
         self._set_banner(level, text, note)
 
 
@@ -1363,12 +1390,11 @@ class App(object):
         # A clock that cannot pass receiver data on is never asked: no
         # button, no "every minute", no age of the last answer.
         passive = self.passive or (self.session is not None and self.session.passive)
-        ask = not self.passive and (self.session is None or self.session.ask_receiver)
         command_state = "disabled" if passive else "normal"
         self.filemenu.entryconfigure("Restore settings*", state = command_state)
         for label in ("Blink the LED of output 1", "Blink the LED of output 2", "Check the setup*", "Run the self-test*"):
             self.clockmenu.entryconfigure(label, state = command_state)
-        state = "normal" if usable and ask else "disabled"
+        state = "normal" if usable and not passive else "disabled"
         self.receiver_button.configure(state = state)
         self.auto_receiver_check.configure(state = state)
         self.receiver_age.configure(text = "" if usable or not self.session else "not available on this clock")
@@ -1377,7 +1403,7 @@ class App(object):
     def _receiver_can_answer(self):
         # False once the clock turned out to have no room for receiver data;
         # the device layer then sends no receiver query anyway.
-        return (self.session is not None and self.session.ask_receiver and
+        return (self.session is not None and not self.session.passive and
                 not ( self.receiver and self.receiver.get('receiver_data') is False ))
 
 
@@ -1529,6 +1555,8 @@ class App(object):
         single = self.session.identity['single']
         lines = describe_changes(changes, ( self.snapshot['freq'] or {} ), freq, single)
         warning = review_warning(changes, freq, base)
+        if session.only_clock:
+            warning = "\n\n".join(filter(None, ( warning, ONLY_CLOCK_WARNING )))
         if source:
             lines.insert(0, "From the %s:" % source)
         if not self.confirm(lines, warning):
@@ -1640,7 +1668,9 @@ class App(object):
     def doctor(self):
         if self.passive or (self.session and self.session.passive) or not self.backend_ready or self.busy():
             return
+        only_path = self.only_path
         self._close_session()
+        self.only_path = only_path               # open it again afterwards
         self.submit('doctor', lbgpsdo.doctor)
 
 
@@ -1735,7 +1765,8 @@ class SmokeTest(object):
     Runs through status, receiver, the self-test, a frequency and level
     change, a change that must not touch the PLL, a restore, a USB unplug and a clock
     that cannot be read, against the simulated "ublox7" clock, then opens a
-    simulated clock on firmware 1.05. Used by CI on every packaged build.
+    simulated clock on firmware 1.05 and changes one without a serial. Used
+    by CI on every packaged build.
     """
 
     TIMEOUT_S = 120
@@ -1881,6 +1912,26 @@ class SmokeTest(object):
                    "receiver age: %r" % app.receiver_age.cget("text"))
         self.check(not [ c for c in self.clock().commands if c[1] == 8 ], "a receiver query was sent")
 
+        # A clock in factory state that reports no usable serial: the user
+        # picks it, its 6.1 GHz oscillator is no fault, and it can be changed
+        # because it is the only one.
+        app._close_session()
+        app.submit('simulate', use_simulation, "factory")
+        yield "waiting for the choice of a clock", lambda: app.banner.cget("text") == "Select a clock" and not app.busy()
+        app.device_box.current(0)
+        app._on_device_selected()
+        yield "opening a clock without a serial", lambda: app.session is not None and app.receiver is not None \
+            and 'receiver' not in app.pending and editable()
+        self.check(app.banner.cget("text").startswith("Locked"), "banner: %r" % app.banner.cget("text"))
+        self.check(not app.snapshot['errors'], "factory setting refused: %r" % app.snapshot['errors'])
+        app.last_write = None
+        app.level_var.set(app.level_choices[2])
+        app.write_button.invoke()
+        yield "changing the only clock without a serial", lambda: app.last_write is not None
+        self.check(app.last_write[0], "write failed: %r" % ( app.last_write[1], ))
+        self.check(self.confirmations[-1][1] == ONLY_CLOCK_WARNING, "review does not mention the missing serial")
+        self.check(self.clock().state[1] == 2, "drive level not changed")
+
 
     def _state(self):
         app = self.app
@@ -1936,7 +1987,7 @@ def build_parser():
     parser.add_argument('--passive', action = 'store_true',
                         help = "Monitor status and settings only. No receiver polls, setup checks or clock commands")
     parser.add_argument('--simulate', nargs = '?', const = "normal", metavar = "KIND",
-                        help = "Use a simulated clock instead of hardware: normal (default), ublox7, nofix, fw105 or mini")
+                        help = "Use a simulated clock instead of hardware: normal (default), ublox7, nofix, fw105, factory or mini")
     parser.add_argument('--smoke-test', action = 'store_true',
                         help = "Run a scripted check against a simulated clock and exit (for CI)")
     parser.add_argument('--require-hidapi', action = 'store_true',
