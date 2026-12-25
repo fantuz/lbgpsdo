@@ -395,7 +395,7 @@ class GPSDO(object):
         """
         Update the configuration.
 
-        Specifiy the parameter by keyword argument. The following arguments are
+        Specify the parameter by keyword argument. The following arguments are
         defined.
 
         :param out1: Enable output 1.
@@ -419,7 +419,7 @@ class GPSDO(object):
         :type nc2_ls: int
         :param skew: Output 2 divider clock skew.
         :type skew: int
-        :param bw: Loop bandwith mode.
+        :param bw: Loop bandwidth mode.
         :type bw: int
 
         :raises: :class:`GPSDOConfigurationException`: Invalid configuration
@@ -530,7 +530,7 @@ class GPSDO(object):
         for the current settings as well as phase relation between output 1 and
         output 2. If a value cannot be computed its entry is `None`.
 
-        Furthermore informations about configuration errors are returned
+        Furthermore information about configuration errors is returned
         through a dict. The keyword of the dict specifies the parameter wheres
         the value is an verbose error message. The dict contains an entry for
         every element of the frequency plan. If there is no error, its value
@@ -816,7 +816,7 @@ class GPSDO(object):
         result += self._format_scaler_line(self.nc1_ls, "NC1_LS", "Output 1 divider factor")
         result += self._format_scaler_line(self.nc2_ls, "NC2_LS", "Output 2 divider factor")
         result += "SKEW   =    %+4d  Clock skew\n"         % self.skew
-        result += "BWSEL  =     %3d  Loop bandwith code\n" % self.bw
+        result += "BWSEL  =     %3d  Loop bandwidth code\n" % self.bw
         result += "\n"
 
         result += "Frequency plan\n"
@@ -1634,7 +1634,7 @@ class GPSDODevice(GPSDO):
                            this is the only connected clock of its model
         :type only_clock: bool
 
-        :raises: :class:`ValueError`: Filter criterias are not unique.
+        :raises: :class:`ValueError`: Filter criteria are not unique.
 
         :returns: Device instance
         :rtype: GPSDODevice
@@ -1654,7 +1654,7 @@ class GPSDODevice(GPSDO):
     @classmethod
     def openall(cls, serial = None, device = None):
         """
-        Opens all devices mathing the filter and return a list of instances.
+        Opens all devices matching the filter and return a list of instances.
 
         This method opens all devices matching the specified filter. The
         parameters are the same like for the `filter()` method.
@@ -1962,7 +1962,7 @@ class GPSDODevice(GPSDO):
         # Check settings.
         freq, errdict, errflag = self.freqplan(ignore_freq_limits = ignore_freq_limits)
 
-        # Dont't upload invalid settings.
+        # Don't upload invalid settings.
         if errflag:
             raise GPSDOConfigurationException({ a: v for a, v in errdict.items() if v is not None })
 

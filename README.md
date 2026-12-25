@@ -552,7 +552,7 @@ N1_HS  =       9  Output common divider factor
 NC1_LS =      24  Output 1 divider factor
 NC2_LS =      60  Output 2 divider factor
 SKEW   =      +0  Clock skew
-BWSEL  =      15  Loop bandwith code
+BWSEL  =      15  Loop bandwidth code
 
 Frequency plan
 --------------
@@ -977,7 +977,7 @@ N1_HS  =     ---  Output common divider factor
 NC1_LS =     ---  Output 1 divider factor
 NC2_LS =     ---  Output 2 divider factor
 SKEW   =      +0  Clock skew
-BWSEL  =      15  Loop bandwith code
+BWSEL  =      15  Loop bandwidth code
 
 Frequency plan
 --------------
@@ -1093,7 +1093,7 @@ streams independently of a device.
 #### Miscellaneous
 
 The `pll` command shows a diagram of the PLL together with the constraints of
-the intermediate frequencies. It outputs just static text an doesn't acces
+the intermediate frequencies. It outputs just static text and doesn't access
 any device.
 
 ```
