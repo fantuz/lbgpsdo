@@ -223,7 +223,8 @@ def test_untrusted_identity_pauses_until_explicit_selection(desktop, kind):
     settle(app)
     assert app.session and app.snapshot
     if kind != "model":
-        assert app.session.passive
+        assert app.session.passive == (kind == "duplicate")
+        assert app.session.only_clock == (kind != "duplicate")
     if kind == "duplicate":
         assert not a.commands and app.receiver is None
 
@@ -248,15 +249,18 @@ def test_only_clock_without_serial_reads_its_receiver(desktop, serial):
     # The clock's own flag says "unlocked" here. Only the receiver shows the fix.
     assert not app.snapshot["status"]["sat_lock"] and app.receiver["fix_ok"]
     level, _, note = app._set_banner.call_args.args
-    assert level == "good" and "Changes are disabled" in note
+    assert level == "good" and note == " ".join([gui.FLAG_NOTE, gui.ONLY_CLOCK_NOTE])
     assert a.commands and all(command[1] == 8 for command in a.commands)
     assert not b.opened
 
 
-def test_clock_without_serial_still_refuses_changes(desktop):
-    app, (a, _) = desktop
+@pytest.mark.parametrize("serial", ["0000000000", "SIM00002"])
+def test_clock_without_serial_next_to_its_twin_refuses_changes(desktop, serial):
+    app, (a, b) = desktop
+    b.connected, b.serial = True, serial
     select_without_serial(app, a)
     s = app.session
+    assert "Changes are disabled" in app._set_banner.call_args.args[2]
     before = dict(s.device.read_config(update=False))
     for command, args in [(s.write, (before, before)), (s.identify, (1,)), (s.selftest, ())]:
         with pytest.raises(PermissionError, match="passive"):
@@ -281,18 +285,111 @@ def test_second_clock_of_the_model_keeps_receiver_unread(desktop, serial):
 
 
 @pytest.mark.parametrize("change", ["second clock", "other path", "new serial"])
-def test_changed_bus_stops_receiver_query_without_serial(desktop, change):
+def test_changed_bus_stops_commands_without_serial(desktop, tmp_path, monkeypatch, change):
     app, (a, b) = desktop
+    monkeypatch.setenv("LBGPSDO_BACKUPS", str(tmp_path / "backups"))
     select_without_serial(app, a)
+    s, before = app.session, app.snapshot["config"]
     if change == "second clock":
         b.connected = True
     elif change == "other path":
         a.connected, b.connected, b.serial = False, True, a.serial
     else:
         a.serial = "SIM00001"
-    with pytest.raises(lbgpsdo.GPSDOIdentityError, match="only clock"):
-        app.session.read_receiver(duration=0.5)
-    assert not a.commands and not b.commands
+    for command in (lambda: s.read_receiver(duration=0.5), lambda: s.identify(1),
+                    lambda: s.write(before, dict(before, level=3))):
+        with pytest.raises(lbgpsdo.GPSDOIdentityError, match="only clock"):
+            command()
+    # An unplugged clock already fails to give its settings.
+    with pytest.raises(lbgpsdo.GPSDODeviceError, match="only clock|unplugged"):
+        s.save_backup(tmp_path / "manual.json")
+    assert not a.commands and not b.commands and not list(tmp_path.iterdir())
+
+
+def test_only_clock_without_serial_can_be_changed_after_review(desktop, tmp_path, monkeypatch):
+    app, (a, b) = desktop
+    monkeypatch.setenv("LBGPSDO_BACKUPS", str(tmp_path))
+    select_without_serial(app, a)
+    before = app.snapshot["config"]
+    reviews = []
+    app.confirm = lambda lines, warning: reviews.append(warning) or True
+    app.show_info = Mock()
+    app._review_data(dict(before, level=3), "test")
+    settle(app)
+    assert reviews == [gui.ONLY_CLOCK_WARNING]
+    assert app.last_write[0] and [c[1] for c in a.commands] == [3]
+    # The automatic backup names the model only, so it still fits once the
+    # clock reports its real serial again. The settings come back exactly.
+    data, meta = gui.load_settings_file(app.last_write[1])
+    assert data == before and "serial" not in meta and meta["usb_id"] == "1dd2:2210"
+    app.restore_file(app.last_write[1])
+    settle(app)
+    assert app.snapshot["config"] == before and len(reviews) == 2
+    app.identify(1)
+    app.selftest()
+    settle(app)
+    assert 2 in [c[1] for c in a.commands]
+    assert app.show_info.call_args.args[0] == "Self-test passed"
+    assert not b.opened
+
+
+def test_only_clock_without_serial_survives_rescan_and_doctor(desktop):
+    app, (a, b) = desktop
+    select_without_serial(app, a)
+    session, opened = app.session, a.opened
+    app.scan()
+    settle(app)
+    assert app.session is session and a.opened == opened and app.selection == 0
+    app.doctor()
+    settle(app)
+    assert app.session and app.session is not session and app.session.only_clock
+    # A second clock of the model ends it. The user has to choose again.
+    b.connected = True
+    app.scan()
+    settle(app)
+    assert app.session is None and not b.opened
+    # So does a failed read, as after unplugging. The next clock that shows
+    # up without a serial is not taken for the old one.
+    b.connected = False
+    select_without_serial(app, a)
+    app._lost(gui.GPSDODeviceError("unplugged"))
+    app.scan()
+    settle(app)
+    assert app.session is None
+
+
+def test_gps_flag_row_explains_the_banner(desktop):
+    app, (a, _) = desktop
+    flag = app.clock_rows["flag"].configure
+    assert flag.call_args.kwargs == dict(text="unlocked", foreground=gui.COLOURS["warn"])
+    app.read_receiver()
+    settle(app)
+    assert flag.call_args.kwargs == dict(text="unlocked, although the receiver has a fix", foreground="")
+    a.receiver_fix = False
+    app.read_receiver()
+    settle(app)
+    assert flag.call_args.kwargs["text"] == "unlocked"
+    a.sat_flag = True
+    app.refresh()
+    settle(app)
+    assert flag.call_args.kwargs == dict(text="locked", foreground="")
+
+
+def test_factory_setting_is_not_logged_as_a_fault(desktop):
+    app, (a, _) = desktop
+    config = lbgpsdo.GPSDO()
+    config.update(**lbgpsdo_sim.FACTORY_CONFIG)
+    a._load(config)
+    app.refresh()
+    settle(app)
+    assert app.snapshot["freq"]["fosc"] == 6100000000 and not app.snapshot["errors"]
+    config.update(fin=99200, nc1_ls=124, nc2_ls=124)
+    a._load(config)
+    app.refresh()
+    settle(app)
+    logged = [call.args[0] for call in app.log.call_args_list if "Oscillator" in call.args[0]]
+    assert logged == ["The clock's settings are outside the checked range: Oscillator frequency is "
+                      "6.200 GHz, but must be in the range of 4.85 GHz to 5.67 GHz"]
 
 
 def test_passive_window_never_asks_clock_without_serial(desktop):

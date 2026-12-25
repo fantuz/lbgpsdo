@@ -30,7 +30,7 @@ import time
 from lbgpsdo_hid import _CythonHidapi, load_backend
 
 
-__version__ = "0.4.9"
+__version__ = "0.4.10"
 
 
 # The HID library is only needed to talk to a real device. Importing it lazily
@@ -91,15 +91,44 @@ def _usable_serial(serial):
             serial.isascii() and serial.isprintable() and not any(c in serial for c in " /\\"))
 
 
-def _verify_identity(clock, backend):
+def _verify_only_clock(clock, backend):
+    """Check a clock that no serial identifies before a command.
+
+    The open HID handle ends when its clock is unplugged, so it cannot lead
+    to another one. The device list must show nothing the user could have
+    meant instead: exactly one clock of this model, at the same path and
+    still without a usable serial.
+    """
+    try:
+        clocks = [ d for d in backend.enumerate()
+                   if d.get('vendor_id') == USB_VENDOR_ID and d.get('product_id') == clock.pid ]
+        opened = clock.device.serial
+    except Exception as e:
+        raise GPSDOIdentityError("Cannot verify the open clock: %s. Check the clock before retrying." % e) from e
+    if (len(clocks) != 1 or clocks[0].get('path') != clock.path.encode() or
+            _usable_serial(clocks[0].get('serial_number')) or _usable_serial(opened)):
+        raise GPSDOIdentityError("This is not or no longer the only clock of its model without a usable serial. "
+                                 "Unplug other clocks of this model and select the clock again.")
+
+
+def _verify_identity(clock, backend, only_clock = None):
     """Check the selection and the open HID handle before each mutating command.
 
     A path can be reused. The enumeration can also change between the first
     and last commands in a batch. Never reopen a path to retry a write.
+
+    `only_clock` (default: the attribute of the clock) accepts a clock
+    without a usable serial if it is the only one of its model.
     """
     serial = clock.serial
     if not _usable_serial(serial):
-        raise GPSDOIdentityError("Clock has no usable USB serial. Keep it read-only and check its identity.")
+        # lbe142x clocks have no such attribute: they always need a serial.
+        if not (getattr(clock, 'only_clock', False) if only_clock is None else only_clock):
+            hint = ("If it is the only connected clock of its model, --only-clock allows changes."
+                    if hasattr(clock, 'only_clock') else "Keep it read-only and check its identity.")
+            raise GPSDOIdentityError("Clock has no usable USB serial. " + hint)
+        _verify_only_clock(clock, backend)
+        return
     try:
         matches = []
         for d in backend.enumerate():
@@ -296,6 +325,20 @@ class GPSDO(object):
     # according to table 26 in Si53xx family reference manual
     LIMIT_FOSC_MIN = 4850000000
     LIMIT_FOSC_MAX = 5670000000
+
+    # Leo Bodnar's own setting for 10 MHz (fin 97600 Hz, N2 = 10 * 6250,
+    # N1_HS 5, NC1_LS 122) runs the oscillator above that range. Clocks can have
+    # it after a firmware flash and lock with it, so this one frequency is
+    # no fault. `solve()` never picks it.
+    FACTORY_FOSC = 6100000000
+
+
+    @classmethod
+    def oscillator_ok(cls, fosc):
+        """Whether a clock may run its oscillator at `fosc` Hz."""
+
+        return cls.LIMIT_FOSC_MIN <= fosc <= cls.LIMIT_FOSC_MAX or fosc == cls.FACTORY_FOSC
+
 
     #
     # Output frequency range is not defined consistently.
@@ -564,10 +607,10 @@ class GPSDO(object):
             value = freq[attr]
             if value is None:
                 errdict[attr] = "%s undefined." % name
-            elif ignore_freq_limits:
+            elif ignore_freq_limits or ( attr == 'fosc' and self.oscillator_ok(value) ):
                 errdict[attr] = None
             elif value < lmin or value > lmax:
-                errdict[attr] = "%s is %s, but %s." % ( name, self._format_freq(value), msg )
+                errdict[attr] = "%s is %s, but %s." % ( name, " ".join(self._format_freq(value).split()), msg )
             else:
                 errdict[attr] = None
 
@@ -581,6 +624,20 @@ class GPSDO(object):
             errdict['skew'] = None
 
         return freq, errdict, any([ v is not None for v in errdict.values() ])
+
+
+    def plan_notes(self, freq):
+        """
+        Explain unusual values of a frequency plan that are no errors.
+
+        :param freq: Frequency plan from `freqplan()`
+        :returns: Dictionary of messages, with the keys of the error dictionary
+        """
+
+        if freq['fosc'] != self.FACTORY_FOSC:
+            return {}
+        return { 'fosc': "6.1 GHz is Leo Bodnar's factory setting for 10 MHz. The manual of the PLL chip "
+                         "specifies 4.85 to 5.67 GHz, so rely on the PLL lock indicator." }
 
 
     def _scale_freq(self, value):
@@ -778,6 +835,14 @@ class GPSDO(object):
             for attr, msg in errdict.items():
                 if msg is not None:
                     result += "%-7s %s\n" % ( attr + ":", msg )
+
+        notes = self.plan_notes(freq)
+        if notes:
+            result += "\n"
+            result += "Notes\n"
+            result += "-----\n"
+            for attr, msg in notes.items():
+                result += "%-7s %s\n" % ( attr + ":", msg )
 
         return result
 
@@ -1025,6 +1090,7 @@ class GPSDO(object):
             },
             'freq':   { k: _fraction_json(v) for k, v in freq.items() },
             'errors': { k: v for k, v in errdict.items() if v is not None },
+            'notes':  self.plan_notes(freq),
             'valid':  not errflag,
         }
 
@@ -1322,7 +1388,9 @@ class UBXParser(object):
                 result[k] = pvt[k]
         sat = messages.get("NAV-SAT") or messages.get("NAV-SVINFO")
         if sat:
-            sats = sat['satellites']
+            # The list also holds satellites the receiver only searches for.
+            # They have no signal yet and may not even be in view.
+            sats = [ x for x in sat['satellites'] if x['cno'] > 0 ]
             used = [ x for x in sats if x['used'] ]
             per = {}
             for x in sats:
@@ -1543,8 +1611,14 @@ class GPSDODevice(GPSDO):
             yield d
 
 
+    # Accept commands for a clock without a usable serial while it is the
+    # only connected clock of its model. Set it after the user chose this
+    # clock. It never relaxes the checks of a clock that has a serial.
+    only_clock = False
+
+
     @classmethod
-    def open(cls, serial = None, device = None):
+    def open(cls, serial = None, device = None, only_clock = False):
         """
         Opens a device and returns an instance.
 
@@ -1556,6 +1630,9 @@ class GPSDODevice(GPSDO):
         :type serial: str | None
         :param device: Device path
         :type device: bytes | None
+        :param only_clock: Allow changes without a usable serial number while
+                           this is the only connected clock of its model
+        :type only_clock: bool
 
         :raises: :class:`ValueError`: Filter criterias are not unique.
 
@@ -1569,7 +1646,9 @@ class GPSDODevice(GPSDO):
         elif len(ds) > 1:
             raise GPSDOAmbiguous("More than one GPSDO device found. Please specify device path or serial number.")
 
-        return cls(ds[0])
+        d = cls(ds[0])
+        d.only_clock = only_clock
+        return d
 
 
     @classmethod
@@ -1983,13 +2062,18 @@ class GPSDODevice(GPSDO):
 
 
     def backup_meta(self, config = None):
-        """Bind a backup to this clock and check the settings actually saved."""
+        """
+        Bind a backup to this clock and check the settings actually saved.
 
-        _verify_identity(self, _hid())
+        The backup of a clock without a usable serial is bound to its model
+        only, so it still fits when the clock reports its serial again.
+        """
+
+        _verify_identity(self, _hid(), only_clock = True)
         if config is None:
             config = { k: getattr(self, k) for k in CONFIG_KEYS }
         return {
-            'serial':   self.serial,
+            **({ 'serial': self.serial } if _usable_serial(self.serial) else {}),
             'usb_id':   "%04x:%04x" % ( self.vid, self.pid ),
             'model':    self.model,
             'firmware': self.firmware,
@@ -3325,11 +3409,14 @@ def selftest(d, reports = 10):
             c['value'] = value
         checks.append(c)
 
-    try:
-        _verify_identity(d, _hid())
-        problem = None
-    except GPSDOIdentityError as e:
-        problem = str(e) if _usable_serial(d.serial) else "The clock reports no serial number or an unusable one."
+    problem = None
+    if not _usable_serial(d.serial):
+        problem = "The clock reports no serial number or an unusable one."
+    else:
+        try:
+            _verify_identity(d, _hid())
+        except GPSDOIdentityError as e:
+            problem = str(e)
     add("device", "warn" if problem else "ok",
         "%s (%04x:%04x), serial %s, firmware %s%s" %
         ( d.model, d.vid, d.pid, d.serial or "(none)", d.firmware,
@@ -3728,7 +3815,7 @@ def command_detail(args):
 
 
 def command_modify(args):
-    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+    with GPSDODevice.open(serial = args.serial, device = args.device, only_clock = args.only_clock) as d:
         d.read()
         d.update(**parser_get_config(args))
         if not args.json:
@@ -3768,7 +3855,8 @@ def check_backup_target(meta, serial, usb_id, migrate = False):
     if 'serial' in meta and meta['serial'] != serial and not (migrate and meta.get('usb_id') == usb_id):
         raise GPSDOConfigurationException({
             'file': "Backup belongs to another clock. For an intentional same-model migration, "
-                    "use restore --serial TARGET --allow-different-clock."
+                    "use restore --serial TARGET --allow-different-clock (or --only-clock instead "
+                    "of --serial if the target reports no usable serial)."
         })
 
 
@@ -3808,9 +3896,10 @@ def command_backup(args):
 
 
 def command_restore(args):
-    if args.allow_different_clock and not args.serial:
-        raise GPSDOConfigurationException({ 'serial': "--allow-different-clock requires the target --serial." })
-    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+    if args.allow_different_clock and not (args.serial or args.only_clock):
+        raise GPSDOConfigurationException({ 'serial': "--allow-different-clock requires the target --serial, or "
+                                                      "--only-clock for a clock without a usable serial." })
+    with GPSDODevice.open(serial = args.serial, device = args.device, only_clock = args.only_clock) as d:
         d.read()
         d.update(**_load_config(args.input_file, None if args.pretend else d, args.allow_different_clock))
         if not args.json:
@@ -3822,7 +3911,7 @@ def command_restore(args):
 
 
 def command_identify(args):
-    with GPSDODevice.open(serial = args.serial, device = args.device) as d:
+    with GPSDODevice.open(serial = args.serial, device = args.device, only_clock = args.only_clock) as d:
         d.identify(args.out)
         if args.seconds:
             time.sleep(args.seconds)
@@ -3837,7 +3926,7 @@ def _analyze_like(args, apply, preset_meta = None):
     """
 
     use_device = args.input_device or args.output_device
-    d = GPSDODevice.open(serial = args.serial, device = args.device) if use_device else GPSDO()
+    d = GPSDODevice.open(serial = args.serial, device = args.device, only_clock = args.only_clock) if use_device else GPSDO()
 
     binding = {}
     try:
@@ -4030,7 +4119,8 @@ def _format_ubx(msg):
     if t in ( "NAV-SAT", "NAV-SVINFO" ):
         used = sum(1 for s in msg['satellites'] if s['used'])
         best = sorted(( s['cno'] for s in msg['satellites'] ), reverse = True)[:4]
-        return "satellites: %d tracked, %d used, best C/N0 %s dBHz\n" % ( len(msg['satellites']), used, best )
+        tracked = sum(1 for s in msg['satellites'] if s['cno'] > 0)
+        return "satellites: %d tracked, %d used, best C/N0 %s dBHz\n" % ( tracked, used, best )
     if t == "NAV-CLOCK":
         return "receiver clock: bias %d ns  drift %d ns/s  tAcc %d ns  fAcc %d ps/s\n" % \
             ( msg['clock_bias_ns'], msg['clock_drift_nsps'], msg['time_acc_ns'], msg['freq_acc_psps'] )
@@ -4070,6 +4160,15 @@ def parser_add_device(p):
         dest = 'device',
         metavar = 'PATH',
         help = "Path specification of the USB HID device")
+
+
+def parser_add_only_clock(p):
+    p.add_argument(
+        '--only-clock',
+        dest = 'only_clock',
+        action = 'store_true',
+        help = "Allow changes to a clock without a usable serial number (missing or all zeros) "
+               "while it is the only connected clock of its model")
 
 
 def parser_add_input(p, required = False):
@@ -4386,6 +4485,7 @@ def build_parser():
         help = "Change configuration of a single device")
 
     parser_add_device(parser_modify)
+    parser_add_only_clock(parser_modify)
     parser_add_pretend(parser_modify)
     parser_add_show_status(parser_modify)
     parser_add_show_freq(parser_modify)
@@ -4415,6 +4515,7 @@ def build_parser():
         help = "Restore configuration of a device")
 
     parser_add_device(parser_restore)
+    parser_add_only_clock(parser_restore)
     parser_add_pretend(parser_restore)
     parser_add_show_freq(parser_restore)
     parser_add_ignore_freq_limits(parser_restore)
@@ -4423,7 +4524,8 @@ def build_parser():
     parser_add_json(parser_restore)
     parser_restore.add_argument(
         '--allow-different-clock', action = 'store_true',
-        help = "Allow a different backup serial for a same-model migration. Requires the target --serial.")
+        help = "Allow a different backup serial for a same-model migration. Requires the target --serial, "
+               "or --only-clock if the target reports no usable serial.")
     parser_restore.set_defaults(func = command_restore)
 
 
@@ -4433,6 +4535,7 @@ def build_parser():
         help = "Identify output channel of a device")
 
     parser_add_device(parser_identify)
+    parser_add_only_clock(parser_identify)
 
     parser_identify_output = parser_identify.add_mutually_exclusive_group(required = True)
 
@@ -4472,6 +4575,7 @@ def build_parser():
         help = "Analyze a configuration")
 
     parser_add_device(parser_analyze)
+    parser_add_only_clock(parser_analyze)
     parser_add_multiinput(parser_analyze)
     parser_add_multioutput(parser_analyze)
     parser_add_config(parser_analyze)
@@ -4487,6 +4591,7 @@ def build_parser():
         help = "Compute PLL settings for output frequencies")
 
     parser_add_device(parser_compute)
+    parser_add_only_clock(parser_compute)
     parser_add_multiinput(parser_compute)
     parser_add_multioutput(parser_compute)
 
@@ -4550,6 +4655,7 @@ def build_parser():
         help = "Description stored with a saved preset")
 
     parser_add_device(parser_preset)
+    parser_add_only_clock(parser_preset)
     parser_add_multiinput(parser_preset)
     parser_add_multioutput(parser_preset)
     parser_add_pretend(parser_preset)

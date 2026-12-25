@@ -43,17 +43,30 @@ function settings(prefixed = false) {
   return view
 }
 
-test('simulated reports match the CLI and desktop warning example', () => {
+test('simulated reports match the CLI, also for the factory setting', () => {
   assert.deepEqual(demo('normal').config,
-    {out1: true, out2: true, levelMa: 8, f1: 10e6, f2: 25e6, fosc: 5.5e9, errors: []})
-  const warning = demo('warning')
-  assert.equal(warning.firmware, '1.17')
-  assert.deepEqual(warning.status, {gps: false, pll: true, loss: 1, length: 64})
-  assert.deepEqual(warning.config,
+    {out1: true, out2: true, levelMa: 8, f1: 10e6, f2: 25e6, fosc: 5.5e9, factory: false, errors: []})
+  const factory = demo('factory')
+  assert.equal(factory.firmware, '1.17')
+  assert.deepEqual(factory.status, {gps: false, pll: true, loss: 1, length: 64})
+  assert.deepEqual(factory.config,
     {out1: true, out2: true, levelMa: 32, f1: 10e6, f2: 10e6, fosc: 6.1e9,
-     errors: ['Oscillator outside 4.85–5.67 GHz.']})
+     factory: true, errors: []})
   assert.equal(demo('mini').config.out2, false)
   assert.deepEqual(demo('unlocked').status, {gps: false, pll: false, loss: 1, length: 2})
+})
+
+test('only the factory setting may exceed the oscillator range', async t => {
+  const {device, start, configs} = rig(t)
+  const bytes = new Uint8Array(60)
+  // 99200 Hz times 10 * 6250 is 6.2 GHz, divided by 5 * 124 for 10 MHz.
+  bytes.set([3, 3, 0x80, 0x83, 1, 0, 0, 0, 6, 105, 24, 0, 1, 123, 0, 0, 123, 0, 0, 0, 9])
+  device.settings = new DataView(bytes.buffer)
+  await start()
+  assert.equal(configs[0].fosc, 6.2e9)
+  assert.equal(configs[0].f1, 10e6)
+  assert.equal(configs[0].factory, false)
+  assert.deepEqual(configs[0].errors, ['Oscillator outside 4.85–5.67 GHz.'])
 })
 
 test('explicit selection, unnumbered settings, passive status and idempotent close', async t => {

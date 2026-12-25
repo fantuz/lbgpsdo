@@ -51,8 +51,9 @@ Browser monitor
 ---------------
 
 Try the [read-only clock monitor](web/README.md) with a simulated dual
-output or Mini clock. The demos include firmware 1.17 with a 6.100 GHz
-oscillator warning and firmware 1.05 with an unlocked PLL. In a desktop
+output or Mini clock. The demos include firmware 1.17 with the
+[factory setting](#factory-setting-with-a-61-ghz-oscillator) and firmware
+1.05 with an unlocked PLL. In a desktop
 browser with WebHID you can also choose a classic clock to view status,
 calculated output frequencies and the last minute of lock history.
 Hardware support is experimental. From v0.4.9, open `clock-monitor.html`
@@ -106,8 +107,9 @@ See the [desktop guide](docs/desktop.md) for selection and reconnect rules.
 The classic `lbgpsdo` commands and desktop app can simulate a clock.
 Set the environment variable `LBGPSDO_SIMULATE` to `normal`,
 `ublox7` (its GPS flag says unlocked while the receiver has a fix), `nofix`,
-`fw105` (firmware 1.05, whose status reports have no room for receiver data)
-or `mini`, or a comma separated list of them. Settings written to a simulated
+`fw105` (firmware 1.05, whose status reports have no room for receiver data),
+`factory` (like `ublox7`, with the factory setting and the serial
+`0000000000`) or `mini`, or a comma separated list of them. Settings written to a simulated
 clock live in memory only. The separate `lbe142x` CLI refuses device access
 while this variable is set because it has no simulator.
 
@@ -188,8 +190,10 @@ output settings and backend error text. Review the result before sharing.
 Nothing is uploaded. A simulation is labelled explicitly.
 
 An exit code of 0 means both reads succeeded. Check the reported flags and
-warnings separately. A 6.100 GHz oscillator can produce a `fosc` warning
-even when the PLL is locked. A GPS flag alone cannot establish the
+warnings separately. An oscillator outside the checked range produces a
+`fosc` warning even when the PLL is locked. The
+[factory setting](#factory-setting-with-a-61-ghz-oscillator) of 6.1 GHz does
+not. A GPS flag alone cannot establish the
 receiver's fix. An access or read failure returns 1 and preserves any
 available fields.
 
@@ -581,6 +585,15 @@ to `modify`, `restore`, `analyze`, `compute` and `preset apply`. Reads can
 take up to three attempts. Commands that change the clock are sent once
 after checking its USB identity, even with `--no-verify`.
 
+Some clocks report the serial number `0000000000`, which identifies no clock.
+Commands that change something refuse such a clock unless you add
+`--only-clock`. They then check that it is the only connected clock of its
+model (see [clock identity](docs/clock-safety.md#clocks-without-a-usable-serial)).
+
+```
+$ ./lbgpsdo.py modify --level 16 --only-clock
+```
+
 To see the available parameters use the help feature of the command.
 
 ```
@@ -705,7 +718,8 @@ $ ./lbgpsdo.py status --json
 
 `detail --json` adds `config` (all settings, with the drive level also in mA
 as `level_ma`), `freq` (every frequency of the plan as
-`{"value": float, "exact": "numerator/denominator"}`), `errors` and `valid`.
+`{"value": float, "exact": "numerator/denominator"}`), `errors`, `notes`
+(unusual values that are no errors) and `valid`.
 
 #### Backup and restore configuration
 
@@ -739,7 +753,8 @@ writes to stdout.
 
 The file also holds a `meta` object with the serial number, model, firmware,
 output frequencies, time and tool version. The serial and USB model bind
-the backup to that clock. If the saved settings fail the standard restore
+the backup to that clock. If the clock reports no usable serial, only the
+model does. If the saved settings fail the standard restore
 checks, `meta.restore_warning` explains why. The desktop warns before the
 change and after a manual save. The CLI prints the warning on standard
 error when saving such a configuration. Keep the file for reference.
@@ -819,7 +834,9 @@ receivers), receiver clock bias and
 drift (NAV-CLOCK), the receiver version (MON-VER) and the antenna status with
 noise and jamming indicators (MON-HW). With `--json` the result
 includes a `summary` with satellites tracked and used per constellation and
-the mean signal level of the used ones. By default it only listens and sends
+the mean signal level of the used ones. A satellite counts as tracked when the
+receiver hears it; the list also holds some it only searches for, with a C/N0
+of 0. By default it only listens and sends
 nothing to the device.
 
 ```
@@ -917,6 +934,23 @@ After the cold start, the PLL stayed unlocked for almost 20 minutes although the
 fix had come back. Unplugging the clock and plugging it in again, with the antenna
 connected, locked it within 12 seconds. A 13 second gap while swapping antennas
 did not unlock it.
+
+#### Factory setting with a 6.1 GHz oscillator
+
+Leo Bodnar's own divider setting for 10 MHz runs the internal oscillator at
+6.1 GHz: 97600 Hz × 10 × 6250, divided by 5 × 122. The manual of the PLL chip
+specifies 4.85 to 5.67 GHz. The same dividers were
+[reported by the owner of a Mini](https://github.com/hamarituc/lbgpsdo/issues/3),
+and the [lbe-142x](https://github.com/bvernoux/lbe-142x) project found their
+97600 Hz reference after a firmware flash. So flashing a clock can bring the
+setting back, whatever was configured before.
+
+Up to 0.4.9 the tools reported this setting as an error and refused to restore
+a backup of it. They now accept exactly this oscillator frequency:
+`detail` explains it under *Notes*, and `backup`, `restore` and the desktop
+app treat it like any valid setting. Every other frequency outside 4.85 to
+5.67 GHz is still an error. `compute` never chooses an oscillator outside that
+range. As with any setting, the PLL lock tells whether the clock runs on it.
 
 #### Analyzing configurations
 
@@ -1086,7 +1120,9 @@ was reported, the clock performs well even outside these limits. The parameter
 `--ignore-freq-limits` skips the internal checks of these limits whenever a
 configuration is written to the device or exported into a file (commands
 `modify`, `backup`, `restore`, `analyze`, `compute`, `preset`). The limit violations are still shown
-in the diagnostic output.
+in the diagnostic output. The
+[factory setting](#factory-setting-with-a-61-ghz-oscillator) needs no such
+parameter.
 
 ### Hardware testing status
 
@@ -1126,6 +1162,8 @@ Arm64) against the simulated clock. It uses the code paths of `status`,
 `gps --poll`, `backup`, `restore` and `modify` listed above. Read-only
 desktop checks on Windows 11 used a real LBE-1418 with firmware 1.05 and
 the 0.4.1 download. Desktop writes still need hardware verification.
+Changes to a clock without a usable serial and the 6.1 GHz factory setting
+(new in 0.4.10) have been checked on the simulated clock only.
 
 `lbe142x.py`: the LBE-1421 commands come from the upstream author, who used
 them on a real LBE-1421. Since 0.4.0 it also works with Debian's

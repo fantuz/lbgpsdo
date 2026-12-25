@@ -39,6 +39,9 @@ separated list of clocks:
     nofix    dual output clock, receiver without fix, PLL locked
     fw105    dual output clock on firmware 1.05: status reports of 2 bytes,
              without room for receiver data, GPS and PLL locked
+    factory  like ublox7, in the state after a firmware flash: Leo Bodnar's
+             setting for 10 MHz (oscillator at 6.1 GHz), 32 mA, and the USB
+             serial 0000000000 such clocks can report
     mini     Mini GPS Reference Clock (single output)
 
 "1", "yes" and "true" mean "normal".
@@ -56,7 +59,11 @@ import lbgpsdo
 # for 10 MHz on output 1 and 25 MHz on output 2 come from the solver.
 DEFAULT_CONFIG = dict(out1 = True, out2 = True, level = 0, skew = 0, bw = 15)
 
-SCENARIOS = ( "normal", "ublox7", "nofix", "fw105", "mini" )
+# Dividers reported in hamarituc/lbgpsdo#3, with both outputs at 10 MHz.
+FACTORY_CONFIG = dict(out1 = True, out2 = True, level = 3, fin = 97600, n3 = 1, n2_hs = 10, n2_ls = 6250,
+                      n1_hs = 5, nc1_ls = 122, nc2_ls = 122, skew = 0, bw = 9)
+
+SCENARIOS = ( "normal", "ublox7", "nofix", "fw105", "factory", "mini" )
 
 # Length of the status reports on the interrupt endpoint: 64 bytes with
 # firmware 1.17, 2 bytes (loss count and status) with firmware 1.05.
@@ -115,7 +122,7 @@ class SimulatedClock(object):
         self.index = index
         self.scenario = scenario
         self.pid = 0x2211 if scenario == "mini" else 0x2210
-        self.serial = "SIM%05d" % ( index + 1 )
+        self.serial = "0000000000" if scenario == "factory" else "SIM%05d" % ( index + 1 )
         self.loss_count = 1
         self.receiver_fix = scenario != "nofix"
         self.sat_flag = scenario in ( "normal", "fw105", "mini" )
@@ -133,7 +140,7 @@ class SimulatedClock(object):
         # cannot be read (as the 0.4.0 Windows build saw on a real clock).
         self.settings_read_fails = False
         g = lbgpsdo.GPSDO()
-        g.update(**(config or _default_config()))
+        g.update(**(config or ( FACTORY_CONFIG if scenario == "factory" else _default_config() )))
         self._load(g)
 
 
@@ -251,7 +258,7 @@ class SimulatedClock(object):
 
 
     def _ubx_payload(self, msg_class, msg_id):
-        ublox7 = self.scenario in ( "ublox7", "mini" )
+        ublox7 = self.scenario in ( "ublox7", "factory", "mini" )
         if ( msg_class, msg_id ) == ( 0x0a, 0x04 ):
             # MON-VER
             sw, hw = ( b"1.00 (59842)", b"00040007" ) if ublox7 else ( b"ROM CORE 3.01 (107888)", b"00080000" )
@@ -279,7 +286,8 @@ class SimulatedClock(object):
             p[76:78] = struct.pack("<H", 145 if fix else 9999)
             return bytes(p)
         if ( msg_class, msg_id ) == ( 0x01, 0x30 ):
-            # NAV-SVINFO: twelve GPS satellites, nine used if there is a fix.
+            # NAV-SVINFO: twelve GPS satellites, eleven with a signal, nine
+            # used if there is a fix.
             sats = [ ( 2, 41 ), ( 5, 38 ), ( 7, 35 ), ( 9, 33 ), ( 13, 31 ), ( 15, 29 ),
                      ( 18, 27 ), ( 20, 24 ), ( 24, 22 ), ( 27, 18 ), ( 29, 16 ), ( 30, 0 ) ]
             p = struct.pack("<IBBH", 0, len(sats), 0x04, 0)

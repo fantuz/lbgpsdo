@@ -4,8 +4,8 @@
 each command that changes a setting, blinks an LED or enables a receiver
 stream. The USB path, product ID and serial must still match the current
 device list. The open HID handle must also report the same serial.
-A missing, all-zero or duplicated serial blocks changes, even when
-selecting a USB path. Use `list`, `status` and `detail` to investigate.
+A duplicated serial blocks changes, even when selecting a USB path.
+Use `list`, `status` and `detail` to investigate.
 Do not unplug a clock that supplies a running station.
 
 Backups and saved device presets also require a verified identity.
@@ -20,12 +20,36 @@ recover. `--no-verify` only skips the final read-back. It cannot override
 the identity check. USB identity helps prevent wrong selection. Verifying a clock's
 authenticity and output accuracy requires independent checks.
 
+## Clocks without a usable serial
+
+A missing or all-zero serial identifies no clock. An LBE-1418 on firmware
+1.17 can report `0000000000` after a restart. Changes to such a clock are
+possible under a stricter rule, checked again before every command:
+
+- It is the only connected clock of its model.
+- It is still at the USB path where it was opened. Unplugging it ends the
+  open connection, so a clock plugged in later is never reached by accident.
+- It still reports no usable serial. A clock whose serial returns has to be
+  selected again.
+
+The command line needs `--only-clock` for this. In the desktop app you select
+the clock by hand, and the review dialog says that the clock has no serial.
+With a second clock of the same model connected, changes stay blocked.
+`--only-clock` never relaxes the checks of a clock that has a serial.
+
+This rule cannot tell one clock from another that was swapped in before you
+opened it. Look at the clock you are about to change. A backup of a clock
+without a usable serial names only the model, so it can also be restored
+after the serial has returned. `lbe142x` has no such rule: it always needs a
+usable serial for changes.
+
 ## Replacement clocks
 
 Keep a fresh backup of the destination. Check the serial on the intended
 clock and compare both USB models. For an intentional migration, the
 `restore` command requires `--allow-different-clock` together with
-`--serial TARGET`. The backup must identify the same USB model. Review
+`--serial TARGET`, or with `--only-clock` if the target reports no usable
+serial. The backup must identify the same USB model. Review
 the plan with `--pretend` first. Legacy configurations without device
 metadata and portable frequency presets remain usable.
 
@@ -40,6 +64,9 @@ the desktop and CLI to check drive, output enables, a saved preset,
 preview and exact restoration of the original settings. Tests for concurrent
 edits change the simulated drive during backup and check that the app sends
 zero commands for the pending frequency edit or restore.
+A simulated clock with the serial `0000000000` checks that changes need
+`--only-clock` or a selection by hand, and stop when a second clock of the
+model appears, the path changes or the serial returns.
 The separate `lbe142x` CLI refuses device access when `LBGPSDO_SIMULATE`
 is set. The automated LBE-142x tests use an in-memory USB fixture.
 A simulator cannot validate USB driver behaviour, physical signal level

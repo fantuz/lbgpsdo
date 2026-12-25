@@ -41,8 +41,11 @@ problem. For example, a missing drive level leaves the oscillator and skew
 checks possible. The inspector never fills missing settings with defaults.
 Only files with all twelve settings can include `frequencies_hz`. It gives the oscillator
 and both outputs as numeric values and exact fractions. These are calculated
-from the saved settings. A 6.100 GHz oscillator fails the normal range check
-even if both outputs calculate to 10 MHz. Keep such a backup for reference.
+from the saved settings. An oscillator outside 4.85–5.67 GHz fails the normal
+range check even if both outputs calculate to 10 MHz. Keep such a backup for
+reference. The one exception is 6.1 GHz, Leo Bodnar's
+[factory setting](../README.md#factory-setting-with-a-61-ghz-oscillator),
+which passes.
 
 `binding` indicates whether the file specifies a USB model, serial number,
 both or neither. The values are `model`, `serial`, `model+serial` and

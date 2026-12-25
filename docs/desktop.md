@@ -72,14 +72,16 @@ and serial even if the USB path changes. If the identity disappears or
 becomes ambiguous, monitoring waits. Switching clocks requires a new
 selection and review.
 
-A clock with a missing or all-zero serial has to be selected by hand and
-cannot be changed: edits, restore, Identify, Doctor and the self-test stay
-disabled. If it is the only connected clock of its model, the window can
-still read its GPS receiver, which changes no setting. An LBE-1418 on
-firmware 1.17 can report the serial `0000000000` after a restart and a GPS
-flag that says "unlocked" although the receiver has a fix. With several
-clocks of that model, or with duplicate serials, only status and settings
-are read.
+A clock with a missing or all-zero serial has to be selected by hand. An
+LBE-1418 on firmware 1.17 can report the serial `0000000000` after a restart.
+If it is the only connected clock of its model, everything works as with
+other clocks, and the review dialog says that the clock has no serial. The
+window keeps it open after *Rescan* and *Doctor*. After unplugging it, select
+it again. With several clocks of that model, or with duplicate serials, only
+status and settings are read, and edits, restore, Identify, Doctor and the
+self-test stay disabled. See
+[clocks without a usable serial](clock-safety.md#clocks-without-a-usable-serial)
+for the checks behind this. Versions up to 0.4.9 never change such a clock.
 
 What the window shows
 ---------------------
@@ -121,7 +123,11 @@ receiver data on" in the README.
 On some clocks the clock's own GPS flag says "unlocked" although the
 receiver has a fix and the output is steered by GPS (see "SAT unlocked
 although the receiver has a fix" in the README). The window then says so
-under the banner and goes by the receiver and the PLL.
+under the banner and in the row *Clock's GPS flag*, and goes by the receiver
+and the PLL.
+
+*Satellites* counts the satellites the receiver hears. Satellites it only
+searches for have no signal and are left out.
 
 Changing settings
 -----------------
@@ -149,9 +155,16 @@ write…*:
 ### When the existing oscillator setting is outside the checked range
 
 The internal oscillator frequency is calculated from the clock's divider
-settings. For example, a clock can report two 10 MHz outputs while its
-dividers imply 6.100 GHz internally. The app checks the oscillator against
-4.85–5.67 GHz. The GPS fix and PLL lock indicators are separate checks.
+settings. The app checks it against 4.85–5.67 GHz. The GPS fix and PLL lock
+indicators are separate checks.
+
+A clock with 10 MHz outputs can run its oscillator at 6.1 GHz. This is Leo
+Bodnar's factory setting, which can come back with a firmware flash. The app
+accepts it, and also saves and restores it. Versions up to 0.4.9 log it as
+"fosc: Oscillator frequency is 6.100 GHz". That line is a false alarm. The
+[README](../README.md#factory-setting-with-a-61-ghz-oscillator) has the
+details. The rest of this section is about any other frequency outside the
+range.
 
 If this is the only warning, you can review a change to the output switches
 or drive level while leaving both frequencies alone. The dialog shows the
@@ -224,6 +237,7 @@ lbgpsdo-gui --simulate            # a normal clock
 lbgpsdo-gui --simulate ublox7     # its GPS flag says unlocked, the receiver has a fix
 lbgpsdo-gui --simulate nofix      # receiver without fix
 lbgpsdo-gui --simulate fw105      # firmware 1.05: the receiver cannot be asked
+lbgpsdo-gui --simulate factory    # factory setting (6.1 GHz), serial 0000000000
 lbgpsdo-gui --simulate mini       # Mini, single output
 ```
 
@@ -259,8 +273,9 @@ tool checks that hidapi loads, writes to and reads back from a simulated
 clock, and runs `status --receiver --check`, `selftest` and `gps --survey`
 there; `lbe142x` starts and lists devices with the real hidapi library; the
 window goes through status, receiver, the self-test, a frequency and level
-change, an output switch (which must not send a PLL command), a restore and a
-USB unplug, all on a simulated clock. On Linux run it under `xvfb-run -a` when
+change, an output switch (which must not send a PLL command), a restore, a
+USB unplug and a change to a clock without a usable serial, all on simulated
+clocks. On Linux run it under `xvfb-run -a` when
 there is no display.
 
 CI can verify a tagged build again when only the publishing scripts, their

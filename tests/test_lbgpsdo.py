@@ -482,13 +482,13 @@ def test_conflicting_modify_arguments_stop_before_hid(pair, monkeypatch, capsys)
 
 
 def test_backup_outside_limits_preserves_json_and_warns(fake, nosleep, capsys):
-    dev = FakeHidDevice(dict(README_CONFIG, fin=97600, n3=1, n2_ls=6250, n1_hs=5,
-                             nc1_ls=122, nc2_ls=122))
+    dev = FakeHidDevice(dict(README_CONFIG, fin=99200, n3=1, n2_ls=6250, n1_hs=5,
+                             nc1_ls=124, nc2_ls=124))
     fake((0x2210, dev))
     rc, out, err = run(capsys, "backup", "-o", "-", "--ignore-freq-limits")
     assert rc == 0 and not dev.sent
     warning = json.loads(out)['meta']['restore_warning']
-    assert "6.100 GHz" in warning and warning in err
+    assert "6.200 GHz" in warning and warning in err
 
 
 def test_backup_failure_keeps_old_file(fake, tmp_path, capsys):
@@ -849,6 +849,9 @@ def test_ubx_7_messages():
     assert [ x['healthy'] for x in sat['satellites'] ] == [ True, False, True, True ]
     summary = UBXParser.summary({ 'NAV-SVINFO': sat })
     assert summary['satellites']['used'] == 1 and summary['satellites']['cno_max'] == 41
+    # SBAS 120 and QZSS 196 have no signal: the receiver is still searching.
+    assert summary['satellites']['tracked'] == 2
+    assert summary['satellites']['per_system'] == { 'GPS': { 'tracked': 1, 'used': 1 }, 'GLONASS': { 'tracked': 1, 'used': 0 } }
 
 
 def test_cli_gps_poll(fake, capsys, monkeypatch):
@@ -927,6 +930,71 @@ def test_unknown_serial_keeps_reads_but_blocks_commands(fake, monkeypatch, seria
                 change()
         d.poll_gps_version()
         assert [ c[1] for c in dev.sent ] == [ 8 ]   # read-only UBX version poll
+
+
+def test_factory_oscillator_is_accepted_and_explained(fake, nosleep, capsys):
+    factory = dict(README_CONFIG, fin = 97600, n3 = 1, n2_hs = 10, n2_ls = 6250, n1_hs = 5, nc1_ls = 122, nc2_ls = 122)
+    dev = FakeHidDevice(factory)
+    fake(( 0x2210, dev ))
+    rc, out, _ = run(capsys, "detail")
+    assert rc == 0 and "Errors" not in out and "!!" not in out
+    assert "Leo Bodnar's factory setting" in out and "4.85 to 5.67 GHz" in out
+    rc, out, _ = run(capsys, "detail", "--json")
+    data = json.loads(out)[0]
+    assert data['valid'] and not data['errors'] and "factory setting" in data['notes']['fosc']
+    # One step away from it is an error again.
+    g = lbgpsdo.GPSDO()
+    g.update(**dict(factory, n2_ls = 6252))
+    assert g.freqplan()[1]['fosc'] and not g.plan()['notes']
+    # Never chosen by the solver, whose plans stay inside the chip's range.
+    g.compute(10000000, fin = 97600)
+    assert g.freqplan()[0]['fosc'] == 4880000000
+
+
+@pytest.mark.parametrize("serial", [ None, "", "0000000000" ])
+def test_only_clock_option_allows_changes_without_serial(fake, nosleep, monkeypatch, capsys, tmp_path, serial):
+    dev = FakeHidDevice()
+    dev.serial = serial
+    backend = fake(( 0x2210, dev ))
+    desc = dict(next(backend.enumerate()), serial_number = serial)
+    devices = [ desc ]
+    monkeypatch.setattr(backend, "enumerate", lambda: devices)
+    rc, _, err = run(capsys, "modify", "--level", "32")
+    assert rc == 1 and "--only-clock" in err and not dev.sent
+    # Reading a backup needs no option. It names the model, not a serial.
+    path = tmp_path / "b.json"
+    assert run(capsys, "backup", "-o", str(path))[0] == 0
+    meta = json.loads(path.read_text())['meta']
+    assert 'serial' not in meta and meta['usb_id'] == "1dd2:2210"
+    assert run(capsys, "modify", "--level", "32", "--only-clock")[0] == 0
+    assert run(capsys, "restore", "-i", str(path), "--only-clock")[0] == 0
+    assert run(capsys, "identify", "--out1", "--only-clock")[0] == 0
+    assert [ c[1] for c in dev.sent ] == [ 3, 3, 2 ]
+    # A backup with a serial needs the migration option, as for any clock.
+    data = dict(json.loads(path.read_text()), meta = dict(meta, serial = "G00049"))
+    path.write_text(json.dumps(data))
+    argv = [ "restore", "-i", str(path), "--only-clock" ]
+    assert run(capsys, *argv)[0] == 2
+    assert run(capsys, *argv, "--allow-different-clock")[0] == 0
+    # Another clock of the model, with or without a serial, ends it.
+    for other in ( "G00001", serial ):
+        devices[1:] = [ dict(desc, path = b"/dev/hidraw1", serial_number = other) ]
+        rc, _, err = run(capsys, "modify", "--level", "16", "--only-clock", "-d", desc['path'].decode())
+        assert rc == 1 and "only clock" in err
+    assert len(dev.sent) == 3
+    # A clock of another model does not matter.
+    devices[1:] = [ dict(desc, path = b"/dev/hidraw1", product_id = 0x2211) ]
+    assert run(capsys, "modify", "--level", "16", "--only-clock", "-d", desc['path'].decode())[0] == 0
+
+
+def test_only_clock_option_does_not_weaken_the_serial_check(fake, capsys, monkeypatch):
+    dev = FakeHidDevice()
+    backend = fake(( 0x2210, dev ))
+    desc = next(backend.enumerate())
+    twin = dict(desc, path = b"/dev/hidraw1")
+    monkeypatch.setattr(backend, "enumerate", lambda: [ desc, twin ])
+    rc, _, err = run(capsys, "modify", "--level", "32", "--only-clock", "-d", desc['path'].decode())
+    assert rc == 1 and "Duplicate" in err and not dev.sent
 
 
 @pytest.mark.parametrize("fault", [ "duplicate", "case-collision", "path", "serial", "model", "handle", "scan" ])

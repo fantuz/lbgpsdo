@@ -22,7 +22,7 @@ def test_webhid_transport():
 
 
 @pytest.mark.parametrize("demo,scenario", [
-    ("normal", "normal"), ("warning", "ublox7"), ("mini", "mini"), ("unlocked", "fw105"),
+    ("normal", "normal"), ("factory", "factory"), ("mini", "mini"), ("unlocked", "fw105"),
 ])
 def test_webhid_demo(monkeypatch, demo, scenario):
     script = "import {demo} from './web/clock.mjs'; console.log(JSON.stringify(demo(process.argv[1])))"
@@ -32,13 +32,7 @@ def test_webhid_demo(monkeypatch, demo, scenario):
     hid = lbgpsdo_sim.SimulatedHid([scenario])
     monkeypatch.setattr(lbgpsdo, "hid", hid)
     clock = hid.clocks[0]
-    if demo == "warning":
-        # Same 6.100 GHz oscillator as the desktop high_oscillator fixture.
-        plan = lbgpsdo.GPSDO()
-        plan.update(out1=True, out2=True, level=3, fin=97600, n3=1, n2_hs=10,
-                    n2_ls=6250, n1_hs=5, nc1_ls=122, nc2_ls=122, skew=0, bw=9)
-        clock._load(plan)
-    elif demo == "unlocked":
+    if demo == "unlocked":
         clock.sat_flag = False
         clock.pll_locked_at = float("inf")
 
@@ -52,6 +46,7 @@ def test_webhid_demo(monkeypatch, demo, scenario):
     mini = clock.pid == 0x2211
     assert view["model"] == ("Mini" if mini else "LBE-1418")
     settings = view["config"]
+    assert settings.pop("factory") == (demo == "factory")
     assert len(settings.pop("errors")) == sum(bool(error) for error in errors.values())
     assert settings == dict(out1=config["out1"], out2=not mini and config["out2"],
                             levelMa=8 * (config["level"] + 1), fosc=freq["fosc"],

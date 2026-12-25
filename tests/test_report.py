@@ -53,14 +53,14 @@ def test_status_and_settings_without_receiver_requests(simulated, monkeypatch, c
 def test_distinguish_existing_oscillator_warning_from_transfer_error(simulated, capsys):
     clock = simulated("ublox7")
     g = cli.GPSDO()
-    g.update(out1=True, out2=True, level=3, fin=97600, n3=1, n2_hs=10,
-             n2_ls=6250, n1_hs=5, nc1_ls=122, nc2_ls=122, skew=0, bw=9)
+    g.update(out1=True, out2=True, level=3, fin=99200, n3=1, n2_hs=10,
+             n2_ls=6250, n1_hs=5, nc1_ls=124, nc2_ls=124, skew=0, bw=9)
     clock._load(g)
     rc, data = report(capsys, "--json")
     assert rc == 0 and data["ok"]
-    assert data["settings"] == dict(oscillator_hz=6100000000, restore_limit_errors=["fosc"])
+    assert data["settings"] == dict(oscillator_hz=6200000000, restore_limit_errors=["fosc"])
     rc, text = report(capsys)
-    assert rc == 0 and "SIMULATION" in text and "6.100 GHz" in text and "fosc" in text
+    assert rc == 0 and "SIMULATION" in text and "6.200 GHz" in text and "fosc" in text
 
 
 @pytest.mark.parametrize("method, missing", [("read", "status"), ("get_feature_report", "settings")])
