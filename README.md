@@ -1,6 +1,43 @@
 Leo Bodnar GPSDO Configuration Utility
 ======================================
 
+<!-- project-badges:start -->
+<p align="center">
+  <a href="https://github.com/fantuz/lbgpsdo/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/fantuz/lbgpsdo/actions/workflows/ci.yml/badge.svg?branch=master" alt="Tests and desktop packages on master" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/actions/workflows/publish.yml?query=branch%3Amaster"><img src="https://github.com/fantuz/lbgpsdo/actions/workflows/publish.yml/badge.svg?branch=master" alt="Verified release packages" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/releases/latest"><img src="https://img.shields.io/github/v/release/fantuz/lbgpsdo?sort=semver&amp;logo=github" alt="Latest release" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/releases"><img src="https://img.shields.io/github/downloads/fantuz/lbgpsdo/total?logo=github&amp;label=downloads" alt="Downloads" height="20"></a>
+  <br>
+  <a href="https://github.com/fantuz/lbgpsdo/releases/latest"><img src="https://img.shields.io/badge/Windows-x64_%7C_Arm64-0078d4" alt="Windows packages for x64 and Arm64" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple_silicon_%7C_Intel-333333?logo=apple&amp;logoColor=white" alt="macOS packages for Apple silicon and Intel" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/releases/latest"><img src="https://img.shields.io/badge/Linux-x86--64_%7C_Arm64-6e5719?logo=linux&amp;logoColor=white" alt="Linux packages for x86-64 and Arm64" height="20"></a>
+  <a href="docs/desktop.md#download"><img src="https://img.shields.io/badge/packages-no_Python_needed-2E7D32" alt="The packages run without a Python installation" height="20"></a>
+  <br>
+  <a href="#desktop-app"><img src="https://img.shields.io/badge/desktop_app-lbgpsdo--gui-365aa2" alt="Desktop app" height="20"></a>
+  <a href="#usage"><img src="https://img.shields.io/badge/command_line-lbgpsdo_%7C_lbe142x-365aa2" alt="Command line tools lbgpsdo and lbe142x" height="20"></a>
+  <a href="web/README.md"><img src="https://img.shields.io/badge/browser_monitor-WebHID,_read--only-365aa2" alt="Read-only browser monitor over WebHID" height="20"></a>
+  <a href="#python-api"><img src="https://img.shields.io/badge/API-Python-365aa2?logo=python&amp;logoColor=white" alt="Python API" height="20"></a>
+  <a href="#monitoring"><img src="https://img.shields.io/badge/metrics-Prometheus-365aa2?logo=prometheus&amp;logoColor=white" alt="Prometheus metrics from the lock monitor" height="20"></a>
+  <br>
+  <a href="#hardware-testing-status"><img src="https://img.shields.io/badge/LBE--1418-checked_on_a_real_clock-2E7D32" alt="LBE-1418: status, backup, self-test and drive level run on a real clock; frequency changes not yet" height="20"></a>
+  <a href="#hardware-testing-status"><img src="https://img.shields.io/badge/Mini-simulated_clock-507269" alt="Mini GPS Reference Clock: tested on the simulated clock" height="20"></a>
+  <a href="#hardware-testing-status"><img src="https://img.shields.io/badge/LBE--1421-used_by_the_upstream_author-507269" alt="LBE-1421: used on a real clock by the upstream author" height="20"></a>
+  <a href="#hardware-testing-status"><img src="https://img.shields.io/badge/LBE--1420_%7C_LBE--1423-no_hardware_test_yet-8a6d00" alt="LBE-1420 and LBE-1423: not tested on hardware with this tool" height="20"></a>
+  <br>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.10 or newer" height="20"></a>
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-Python_3.10_%7C_3.12_%7C_3.13-3776AB?logo=python&amp;logoColor=white" alt="Tests run on Python 3.10, 3.12 and 3.13" height="20"></a>
+  <a href="COPYING.md"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later license" height="20"></a>
+  <a href=".github/dependabot.yml"><img src="https://img.shields.io/badge/Dependabot-weekly-025E8C?logo=dependabot&amp;logoColor=white" alt="Weekly Dependabot updates" height="20"></a>
+  <a href="https://github.com/hamarituc/lbgpsdo"><img src="https://img.shields.io/badge/fork_of-hamarituc%2Flbgpsdo-6e7781" alt="Fork of hamarituc/lbgpsdo" height="20"></a>
+  <br>
+  <a href="https://github.com/fantuz/lbgpsdo/commits/master"><img src="https://img.shields.io/github/last-commit/fantuz/lbgpsdo/master" alt="Last commit on master" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/graphs/commit-activity"><img src="https://img.shields.io/github/commit-activity/m/fantuz/lbgpsdo" alt="Commit activity" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/issues"><img src="https://img.shields.io/github/issues/fantuz/lbgpsdo" alt="Open issues" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/pulls"><img src="https://img.shields.io/github/issues-pr/fantuz/lbgpsdo" alt="Open pull requests" height="20"></a>
+  <a href="https://github.com/fantuz/lbgpsdo/discussions"><img src="https://img.shields.io/badge/discussions-community-507269" alt="Community discussions" height="20"></a>
+</p>
+<!-- project-badges:end -->
+
 This project provides a desktop app, a set of command line utilities and a
 Python API to calculate, analyze, retrieve and update the configuration of Leo
 Bodnar GPSDO devices. The provided tools support the following devices:
@@ -552,7 +589,7 @@ N1_HS  =       9  Output common divider factor
 NC1_LS =      24  Output 1 divider factor
 NC2_LS =      60  Output 2 divider factor
 SKEW   =      +0  Clock skew
-BWSEL  =      15  Loop bandwith code
+BWSEL  =      15  Loop bandwidth code
 
 Frequency plan
 --------------
@@ -977,7 +1014,7 @@ N1_HS  =     ---  Output common divider factor
 NC1_LS =     ---  Output 1 divider factor
 NC2_LS =     ---  Output 2 divider factor
 SKEW   =      +0  Clock skew
-BWSEL  =      15  Loop bandwith code
+BWSEL  =      15  Loop bandwidth code
 
 Frequency plan
 --------------
@@ -1093,7 +1130,7 @@ streams independently of a device.
 #### Miscellaneous
 
 The `pll` command shows a diagram of the PLL together with the constraints of
-the intermediate frequencies. It outputs just static text an doesn't acces
+the intermediate frequencies. It outputs just static text and doesn't access
 any device.
 
 ```
